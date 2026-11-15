@@ -1,0 +1,636 @@
+// The MIT License (MIT)
+// 
+// Copyright (c) 2023 github.com/mrprint
+// 
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// 
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+// 
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "Substrings.hpp"
+#include "EntropyCache.hpp"
+#include "Matcher.hpp"
+#include "FastLog2.hpp"
+
+namespace
+{
+    using namespace substrings;
+
+    int failures = 0;
+    int checks = 0;
+
+    void check(bool condition, const std::string& name)
+    {
+        ++checks;
+        if (condition)
+        {
+            std::cout << "ok   " << name << '\n';
+        }
+        else
+        {
+            ++failures;
+            std::cout << "FAIL " << name << '\n';
+        }
+    }
+
+    bool is_ascii_ref(std::string_view data)
+    {
+        for (unsigned char c : data)
+        {
+            if (c > 127)
+                return false;
+        }
+        return true;
+    }
+
+    std::map<std::string, std::size_t> reference_counts(
+        std::string_view data,
+        std::size_t minl,
+        std::size_t maxl,
+        unsigned to_skip,
+        bool ascii_only)
+    {
+        std::map<std::string, std::size_t> counts;
+        if (data.size() < minl)
+            return counts;
+
+        for (std::size_t start = 0; start + minl <= data.size(); ++start)
+        {
+            const auto max_len = std::min(maxl, data.size() - start);
+            for (std::size_t length = minl; length <= max_len; ++length)
+            {
+                if (length % to_skip != 0)
+                    continue;
+
+                const auto sub = data.substr(start, length);
+                if (ascii_only && !is_ascii_ref(sub))
+                    break;
+
+                counts[std::string(sub)]++;
+            }
+        }
+        return counts;
+    }
+
+    bool same_counts(const Keys& actual, const std::map<std::string, std::size_t>& expected)
+    {
+        if (actual.size() != expected.size())
+            return false;
+
+        for (const auto& [key, value] : actual)
+        {
+            const auto it = expected.find(std::string(key));
+            if (it == expected.end() || it->second != value)
+                return false;
+        }
+        return true;
+    }
+
+    struct InspectableSubstrings : Substrings
+    {
+        using Substrings::Substrings;
+
+        const Keys& all_keys() const
+        {
+            return keys;
+        }
+
+        Result sorted_from(const Keys& source, std::size_t amount)
+        {
+            Result result;
+            top_w(result, source, amount);
+            return result;
+        }
+
+        std::size_t reserve_for(std::size_t amount) const
+        {
+            return calc_reserve(amount);
+        }
+    };
+
+    struct InspectableConcurrent : SubstringsConcurrent
+    {
+        using SubstringsConcurrent::SubstringsConcurrent;
+
+        auto tune(const std::string& path, unsigned pool_size, unsigned scale)
+        {
+            return tune_on_size(path, pool_size, scale);
+        }
+
+        static auto estimation(
+            std::size_t psize,
+            std::size_t dv,
+            std::size_t md,
+            unsigned pool_size)
+        {
+            return Estimations{psize, dv, md, pool_size};
+        }
+
+        template <class E>
+        static auto ranges(const E& estimation, std::size_t maxl)
+        {
+            return slice(estimation, maxl);
+        }
+    };
+
+    std::filesystem::path make_temp_file(std::size_t size)
+    {
+        const auto path =
+            std::filesystem::temp_directory_path() /
+            ("substrings_test_" + std::to_string(size) + ".bin");
+
+        std::ofstream file(path, std::ios::binary);
+        const std::string data(size, '\0');
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        return path;
+    }
+
+    void test_process_all_starts()
+    {
+        std::string data = "abcde";
+        InspectableSubstrings subs(2, 2, 1);
+        subs.process(data, false, false);
+
+        const auto expected = reference_counts(data, 2, 2, 1, false);
+        check(same_counts(subs.all_keys(), expected),
+              "process() counts every start through the end of the data");
+        check(subs.all_keys().find(std::string_view("de")) != subs.all_keys().end(),
+              "process() includes the last two-byte window");
+    }
+
+    void test_process_short_data()
+    {
+        InspectableSubstrings subs(2, 5, 1);
+        bool threw = false;
+        try
+        {
+            subs.process("abc", false, false);
+        }
+        catch (const std::exception&)
+        {
+            threw = true;
+        }
+
+        check(!threw, "process() does not throw when data is shorter than maxl");
+    }
+
+    void test_process_empty_data()
+    {
+        InspectableSubstrings subs(1, 2, 1);
+        bool threw = false;
+        try
+        {
+            subs.process("", false, false);
+        }
+        catch (const std::exception&)
+        {
+            threw = true;
+        }
+
+        check(!threw, "process() handles empty data");
+    }
+
+    void test_process_one_char()
+    {
+        std::string data = "a";
+        InspectableSubstrings subs(1, 1, 1);
+        subs.process(data, false, false);
+
+        check(subs.all_keys().size() == 1 &&
+                  subs.all_keys().find(std::string_view("a")) != subs.all_keys().end(),
+              "process() handles one character with minl == maxl == 1");
+    }
+
+    void test_process_exact_maxl()
+    {
+        std::string data = "abc";
+        InspectableSubstrings subs(3, 3, 1);
+        subs.process(data, false, false);
+
+        check(subs.all_keys().size() == 1 &&
+                  subs.all_keys().find(std::string_view("abc")) != subs.all_keys().end(),
+              "process() handles data whose length equals maxl");
+    }
+
+    void test_process_skip_filter()
+    {
+        std::string data = "abcdef";
+        InspectableSubstrings subs(2, 4, 2);
+        subs.process(data, false, false);
+
+        const auto expected = reference_counts(data, 2, 4, 2, false);
+        check(same_counts(subs.all_keys(), expected),
+              "process() applies the length skip filter");
+    }
+
+    void test_process_trailing_suffix()
+    {
+        std::string data = "abcde";
+        InspectableSubstrings subs(2, 3, 1);
+        subs.process(data, false, false);
+
+        const auto expected = reference_counts(data, 2, 3, 1, false);
+        check(same_counts(subs.all_keys(), expected),
+              "process() includes trailing windows shorter than maxl");
+        check(subs.all_keys().find(std::string_view("de")) != subs.all_keys().end(),
+              "process() includes the two-byte suffix");
+    }
+
+    void test_process_ascii()
+    {
+        std::string data;
+        data.push_back('a');
+        data.push_back('b');
+        data.push_back(static_cast<char>(0x80));
+        data.push_back('c');
+        data.push_back('d');
+
+        InspectableSubstrings subs(2, 3, 1);
+        subs.process(data, true, false);
+
+        const auto expected = reference_counts(data, 2, 3, 1, true);
+        check(same_counts(subs.all_keys(), expected),
+              "process() stops a start at the first non-ascii substring");
+    }
+
+    void test_process_non_ascii()
+    {
+        std::string data;
+        data.push_back('a');
+        data.push_back('b');
+        data.push_back(static_cast<char>(0x80));
+        data.push_back('c');
+        data.push_back('d');
+
+        InspectableSubstrings subs(2, 3, 1);
+        subs.process(data, false, false);
+
+        const auto expected = reference_counts(data, 2, 3, 1, false);
+        check(same_counts(subs.all_keys(), expected),
+              "process() keeps non-ascii substrings when ascii is false");
+    }
+
+    void test_process_file_short()
+    {
+        const auto path =
+            std::filesystem::path(TEST_DATA_DIR) / "edge_short.bin";
+
+        InspectableSubstrings subs(2, 5, 1);
+        bool threw = false;
+        try
+        {
+            subs.process_file(path.string());
+        }
+        catch (const std::exception&)
+        {
+            threw = true;
+        }
+
+        check(!threw, "process_file() does not throw on a short file");
+    }
+
+    void test_process_file_empty()
+    {
+        const auto path =
+            std::filesystem::path(TEST_DATA_DIR) / "edge_empty.bin";
+
+        InspectableSubstrings subs(1, 2, 1);
+        bool threw = false;
+        try
+        {
+            subs.process_file(path.string());
+        }
+        catch (const std::exception&)
+        {
+            threw = true;
+        }
+
+        check(!threw, "process_file() does not throw on an empty file");
+    }
+
+    void test_process_file_golden()
+    {
+        const auto data_dir = std::filesystem::path(TEST_DATA_DIR);
+        std::ifstream input(data_dir / "small_ascii.txt", std::ios::binary);
+        if (!input)
+        {
+            check(false, "generated small_ascii.txt is missing; run generate_data.py");
+            return;
+        }
+
+        const std::string data(
+            (std::istreambuf_iterator<char>(input)),
+            std::istreambuf_iterator<char>());
+
+        std::map<std::string, std::size_t> expected;
+        std::ifstream expected_file(data_dir / "expected_small_ascii.tsv");
+        std::string line;
+        while (std::getline(expected_file, line))
+        {
+            const auto pos = line.find('\t');
+            if (pos == std::string::npos)
+                continue;
+            expected[line.substr(0, pos)] =
+                static_cast<std::size_t>(std::stoull(line.substr(pos + 1)));
+        }
+
+        InspectableSubstrings subs(2, 4, 2);
+        subs.process(data, false, false);
+        check(same_counts(subs.all_keys(), expected),
+              "process() matches the Python golden counts");
+    }
+
+    void test_top_order()
+    {
+        std::string ab = "ab";
+        std::string ba = "ba";
+        std::string aa = "aa";
+
+        Keys keys;
+        keys[ab] = 2;
+        keys[ba] = 2;
+        keys[aa] = 1;
+
+        InspectableSubstrings subs(1, 2, 1);
+        const auto result = subs.sorted_from(keys, 3);
+
+        check(result.size() == 3, "top_w() keeps all three keys");
+        check(result[0].first == "ba", "top_w() orders equal counts by descending key");
+        check(result[1].first == "ab", "top_w() orders the next equal-count key");
+        check(result[2].first == "aa", "top_w() orders the lower count last");
+    }
+
+    void test_top_amount()
+    {
+        std::string data = "abab";
+        InspectableSubstrings subs(1, 2, 1);
+        subs.process(data, false, false);
+
+        const auto result = subs.top(2);
+        check(result.size() == 2, "top() returns the requested amount when enough keys exist");
+    }
+
+    void test_reserve()
+    {
+        InspectableSubstrings subs(6, 10, 3);
+        check(subs.reserve_for(30) == 30 * 10 * (10 - 6 + 1) / 3,
+              "calc_reserve() uses the documented formula");
+    }
+
+    float reference_entropy(std::string_view data)
+    {
+        std::array<unsigned, 256> freqs{};
+        for (unsigned char c : data)
+            ++freqs[c];
+
+        const auto size = static_cast<double>(data.size());
+        double entropy = 0.0;
+        for (unsigned freq : freqs)
+        {
+            if (freq != 0)
+            {
+                const double p = freq / size;
+                entropy -= p * std::log2(p);
+            }
+        }
+        return static_cast<float>(entropy);
+    }
+
+    void test_entropy_cache()
+    {
+        std::string data = "aaaaabbbbb";
+        EntropyCache cache;
+
+        for (std::size_t start = 0; start + 3 <= data.size(); ++start)
+        {
+            const auto window = std::string_view(data).substr(start, 3);
+            const float actual = cache.estimate(window, start, 3);
+            const float expected = reference_entropy(window);
+            check(std::abs(actual - expected) < 1e-3f,
+                  "EntropyCache.estimate() matches Shannon entropy at start " +
+                      std::to_string(start));
+        }
+    }
+
+    void test_entropy_single_char()
+    {
+        EntropyCache cache;
+        const float entropy = cache.estimate("a", 0, 1);
+        check(std::abs(entropy) < 1e-6f,
+              "EntropyCache.estimate() returns zero for one character");
+    }
+
+    void test_fast_log2()
+    {
+        myfastmath::Log2<float> log2;
+
+        const double values[] = {0.001, 0.1, 0.5, 1.0, 1.5, 2.0, 3.7, 1000000.0};
+        for (double value : values)
+        {
+            const double actual = log2.log2(static_cast<float>(value));
+            const double expected = std::log2(value);
+            check(std::abs(actual - expected) < 2e-4,
+                  "fast log2 matches std::log2 for " + std::to_string(value));
+        }
+    }
+
+    void test_matcher()
+    {
+        Matcher matcher(0.8);
+
+        check(!matcher.get_close_matches("hello"),
+              "Matcher returns false when nothing has been appended");
+
+        matcher.append("hello");
+        check(matcher.get_close_matches("hello"),
+              "Matcher matches an identical string");
+        check(!matcher.get_close_matches("world"),
+              "Matcher rejects a dissimilar string");
+
+        matcher.append("world");
+        check(matcher.get_close_matches("hello"),
+              "Matcher still finds the earlier stored string");
+        check(matcher.get_close_matches("world"),
+              "Matcher finds a stored string after append");
+    }
+
+    void test_tune_on_size()
+    {
+        const auto path_300 = make_temp_file(300);
+        const auto path_20 = make_temp_file(20);
+
+        InspectableConcurrent subs(6, 10, 3, 1, 30);
+
+        const auto large = subs.tune(path_300.string(), 3, 1);
+        check(large.pool_size == 3 && large.psize == 3 &&
+                  large.dv == 100 && large.md == 0,
+              "tune_on_size() splits a 300-byte file into three 100-byte chunks");
+
+        const auto small = subs.tune(path_20.string(), 4, 1);
+        check(small.pool_size == 1 && small.psize == 1 &&
+                  small.dv == 20 && small.md == 0,
+              "tune_on_size() falls back to one pool for a small file");
+
+        std::filesystem::remove(path_300);
+        std::filesystem::remove(path_20);
+    }
+
+    void test_slice_single_chunk()
+    {
+        const auto estimation = InspectableConcurrent::estimation(1, 20, 0, 1);
+        const auto view = InspectableConcurrent::ranges(estimation, 10);
+
+        std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        for (const auto& item : view)
+            ranges.push_back(item.second);
+
+        if (ranges.size() != 1)
+        {
+            check(false, "slice() returns the expected number of chunks");
+            return;
+        }
+
+        check(ranges[0].first == 0 && ranges[0].second == 20,
+              "slice() ends a single chunk at the file size");
+    }
+
+    void test_slice_two_chunks()
+    {
+        const auto estimation = InspectableConcurrent::estimation(2, 150, 0, 2);
+        const auto view = InspectableConcurrent::ranges(estimation, 10);
+
+        std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        for (const auto& item : view)
+            ranges.push_back(item.second);
+
+        if (ranges.size() != 2)
+        {
+            check(false, "slice() returns the expected number of chunks");
+            return;
+        }
+
+        check(ranges[0].first == 0 && ranges[0].second == 150,
+              "slice() first chunk covers exactly dv bytes");
+        check(ranges[1].first == 140 && ranges[1].second == 300,
+              "slice() last chunk reaches the end of the file");
+    }
+
+    void test_slice_three_chunks()
+    {
+        const auto estimation = InspectableConcurrent::estimation(3, 100, 0, 3);
+        const auto view = InspectableConcurrent::ranges(estimation, 10);
+
+        std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        for (const auto& item : view)
+            ranges.push_back(item.second);
+
+        if (ranges.size() != 3)
+        {
+            check(false, "slice() returns the expected number of chunks");
+            return;
+        }
+
+        check(ranges[0].first == 0 && ranges[0].second == 100,
+              "slice() first chunk covers exactly dv bytes");
+        check(ranges[1].first == 90 && ranges[1].second == 200,
+              "slice() middle chunk overlaps by maxl and covers dv bytes");
+        check(ranges[2].first == 190 && ranges[2].second == 300,
+              "slice() last chunk reaches the end of the file");
+    }
+
+    void test_tune_and_slice_exact_maxl()
+    {
+        const auto path = make_temp_file(10);
+        InspectableConcurrent subs(6, 10, 3, 1, 30);
+        const auto estimation = subs.tune(path.string(), 1, 1);
+        const auto view = InspectableConcurrent::ranges(estimation, 10);
+
+        std::vector<std::pair<std::size_t, std::size_t>> ranges;
+        for (const auto& item : view)
+            ranges.push_back(item.second);
+
+        check(ranges.size() == 1 &&
+                  ranges[0].first == 0 && ranges[0].second == 10,
+              "tune_on_size() plus slice() do not read past a file of maxl bytes");
+
+        std::filesystem::remove(path);
+    }
+
+    void run_tests()
+    {
+        test_process_all_starts();
+        test_process_short_data();
+        test_process_empty_data();
+        test_process_one_char();
+        test_process_exact_maxl();
+        test_process_skip_filter();
+        test_process_trailing_suffix();
+        test_process_ascii();
+        test_process_non_ascii();
+        test_process_file_short();
+        test_process_file_empty();
+        test_process_file_golden();
+
+        test_top_order();
+        test_top_amount();
+        test_reserve();
+
+        test_entropy_cache();
+        test_entropy_single_char();
+        test_fast_log2();
+        test_matcher();
+
+        test_tune_on_size();
+        test_slice_single_chunk();
+        test_slice_two_chunks();
+        test_slice_three_chunks();
+        test_tune_and_slice_exact_maxl();
+    }
+}
+
+int main(int argc, char* argv[])
+{
+    bool verbose = false;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::string_view(argv[i]) == "--verbose")
+            verbose = true;
+    }
+
+    run_tests();
+
+    std::cout << '\n'
+              << checks << " checks, "
+              << failures << " failures\n";
+
+    if (verbose)
+        std::cout << "Run with SUBSTRINGS_BUILD_TESTS=ON and the Debug configuration.\n";
+
+    return failures == 0 ? 0 : 1;
+}

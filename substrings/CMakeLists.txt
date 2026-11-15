@@ -141,3 +141,14 @@ set(ADDITIONAL_LIBRARY_DEPENDENCIES
     "$<$<NOT:$<BOOL:${MSVC}>>:-latomic>"
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE "${ADDITIONAL_LIBRARY_DEPENDENCIES}")
+
+################################################################################
+# Tests
+# Separate target. Not part of the main release executable; enable explicitly
+# with -DSUBSTRINGS_BUILD_TESTS=ON and build it in the Release configuration.
+################################################################################
+option(SUBSTRINGS_BUILD_TESTS "Build the substrings test executable" OFF)
+if(SUBSTRINGS_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
