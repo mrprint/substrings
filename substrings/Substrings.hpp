@@ -69,7 +69,7 @@ namespace substrings
     public:
         Substrings(std::size_t minl, std::size_t maxl, unsigned to_skip);
         virtual ~Substrings();
-        void process_file(const std::string& path);
+        void process_file(const std::string& path, bool ascii = false, bool filter = true);
         void process(DataView data, bool ascii = false, bool filter = true);
         auto top(std::size_t amount)
         {
@@ -110,7 +110,7 @@ namespace substrings
     public:
         SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount);
         virtual ~SubstringsConcurrent();
-        void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1);
+        void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0);
         generator_ns::generator<ResultEl> top_c();
     protected:
         size_t calc_reserve() const

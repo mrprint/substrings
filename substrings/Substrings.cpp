@@ -41,7 +41,7 @@ Substrings::Substrings(size_t minl, size_t maxl, unsigned to_skip) : minl(minl),
 
 Substrings::~Substrings() {}
 
-void Substrings::process_file(const string& path)
+void Substrings::process_file(const string& path, bool ascii, bool filter)
 {
     {
         ifstream f(path, ios::in | ios::binary);
@@ -50,7 +50,7 @@ void Substrings::process_file(const string& path)
         f.read(fdata.data(), sz);
         sdata.swap(fdata);
     }
-    process(sdata);
+    process(sdata, ascii, filter);
 }
 
 void Substrings::process(DataView data, bool ascii, bool filter)
@@ -106,11 +106,12 @@ generator_ns::generator<ResultEl> SubstringsConcurrent::top_c()
         co_yield i;
 }
 
-void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale)
+void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale, unsigned procs_count)
 {
     TimeIt time_it("Calculation time is");
 
-    const unsigned procs_count = max(thread::hardware_concurrency() * 2, 1u);
+    if (procs_count == 0)
+        procs_count = max(thread::hardware_concurrency() * 2, 1u);
     const auto estms = tune_on_size(path, procs_count, static_cast<unsigned>(scale));
 
     ProgressIndicator indicator(estms.psize);

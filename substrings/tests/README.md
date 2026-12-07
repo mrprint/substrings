@@ -84,3 +84,109 @@ cmake --build build-release --config Release
 ```
 
 No tests appear in that build because `SUBSTRINGS_BUILD_TESTS` is not enabled.
+
+## 7. Benchmarks
+
+Benchmarks are a separate executable target, `substrings_benchmarks`. They are **not** registered with CTest and are not run automatically.
+
+Generate deterministic benchmark datasets:
+
+```powershell
+python tests/generate_benchmark_data.py
+```
+
+The files are written to `tests/data/benchmarks/`.
+
+Build the benchmark target:
+
+```powershell
+cmake --build build-tests-release --config Release --target substrings_benchmarks
+```
+
+Run from the repository root. Example:
+
+```powershell
+build-tests-release\substrings\tests\Release\substrings_benchmarks.exe `
+  --mode all `
+  --file tests/data/benchmarks/uniform8_medium.bin `
+  --min 6 --max 10 --skip 3 --top 100 --repeat 3 --quiet
+```
+
+Modes:
+
+- `log2` — `FastLog2` vs `std::log2`.
+- `entropy` — sequential `EntropyCache::estimate()` windows.
+- `process` — single-thread `Substrings::process()` in memory.
+- `top` — `top_w()` sorting.
+- `matcher` — `Matcher::get_close_matches()` over the top candidates.
+- `concurrent` — `SubstringsConcurrent::process_c()` with taskflow.
+- `concurrent_top` — end-to-end `process_c()` plus `top_c()`, including the `Matcher` dedup pass; reports process, top, and total times.
+- `reserve` — `process()` without reserve vs with `keys.reserve(expected_key_count)`.
+- `pool` — sweeps `top_w` candidate-pool sizes around `calc_reserve(top)` and measures the `Matcher` cost for each pool.
+- `threads` — concurrent processing with `--thread-factor`; `1.0`, `1.5`, `2.0`, `4.0` scale `hardware_concurrency()`.
+- `lengths` — fixed `minl/maxl/skip` combinations.
+- `entropy_variants` — fixed sequential windows, random windows, explicit reset every 1000 windows, and changing window length.
+- `ascii_filter` — raw, ASCII-only, filter-only, and ASCII+filter variants, plus check-only and entropy-only costs.
+- `truncate` — `drop_volume` values `0, 1, 2, 4, 8`; reports reduced key count and `top_c()` result count.
+- `process_file` — whole-file read plus `process()` with the same ASCII/filter options.
+- `all` — all CPU modes above for the given file. It does **not** include `io`.
+- `io` — optional I/O-only mode. It reads the same file but does no substring processing.
+
+Use `--nofilter` for raw enumeration, `--ascii` for the ASCII filter, `--quiet` to suppress the concurrent progress indicator, and `--thread-factor F` for the `threads` mode. Output reports min, median, max and mean time per run.
+
+### Optional I/O mode
+
+`io` compares file-reading strategies without processing the data:
+
+- `--io-variant whole` — one `ifstream::read` for the whole file.
+- `--io-variant sequential` — one stream, sequential slice reads.
+- `--io-variant shared_mutex` — one shared stream guarded by a mutex.
+- `--io-variant open_per_chunk_mutex` — a stream opened per slice inside a mutex; this mirrors the current `process_c()` I/O path.
+- `--io-variant own_stream` — each thread opens its own stream and reads its assigned slices without a mutex; `--io-pattern striped` or `contiguous` chooses the slice assignment.
+
+Other options are `--slice BYTES`, `--threads N`, and `--cache warm|cold|none`. `warm` reads the file once before measuring; `cold` attempts cache eviction, which is only reliable on POSIX (`posix_fadvise`). On Windows it prints a warning, so a true cold measurement needs a fresh file or a run immediately after reboot. Throughput is reported as `median_mb_s`.
+
+Large deterministic I/O files are optional:
+
+```powershell
+python tests/generate_benchmark_data.py --io-sizes 67108864 536870912
+```
+
+### Compiler-flag variants
+
+The benchmark target has three CMake options:
+
+- `SUBSTRINGS_BENCH_OPTIMIZATION=full|o2` — `full` is `/O2;/Ob2;/Oi`, `o2` is `/O2` only;
+- `SUBSTRINGS_BENCH_AVX2=ON|OFF` — adds or omits `/arch:AVX2`;
+- `SUBSTRINGS_BENCH_IPO=ON|OFF` — enables or disables interprocedural optimization.
+
+Build separate directories with different combinations. The helper script does this:
+
+```powershell
+.\substrings\tests\build_benchmark_variants.ps1 -VcpkgRoot <vcpkg-root>
+```
+
+It builds `o2`, `avx2`, `ipo`, and `default` variants under `build-bench-variants/`. Their executables are:
+
+```text
+build-bench-variants\o2\substrings\tests\Release\substrings_benchmarks.exe
+build-bench-variants\avx2\substrings\tests\Release\substrings_benchmarks.exe
+build-bench-variants\ipo\substrings\tests\Release\substrings_benchmarks.exe
+build-bench-variants\default\substrings\tests\Release\substrings_benchmarks.exe
+```
+
+### Benchmark suite plan
+
+`tests/run_benchmarks.py` is the full suite plan. By default it prints commands and does not run anything:
+
+```powershell
+python tests/run_benchmarks.py
+```
+
+Execute the plan explicitly:
+
+```powershell
+python tests/run_benchmarks.py --run
+```
+
+Use `--phase core`, `--phase extra`, `--phase io`, or `--phase all` (default). `extra` runs the reserve/pool/threads/lengths/entropy/ascii/truncate/process-file benchmarks. `--generate` also runs the data generators, and `--exe` overrides the benchmark executable path. If the large I/O files are missing, the script prints a warning; run it with `--generate` or generate them first.

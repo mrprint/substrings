@@ -1,7 +1,14 @@
-# Test target for substrings.
+# Test and benchmark targets for substrings.
 # This directory is only added by the top-level CMakeLists when
-# SUBSTRINGS_BUILD_TESTS is ON. The test executable is a separate target
-# and is not part of the main release executable.
+# SUBSTRINGS_BUILD_TESTS is ON. Both executables are separate targets
+# and are not part of the main release executable.
+
+# Benchmark build variants. Cache variables so separate build directories
+# can be configured with different compiler-flag combinations.
+option(SUBSTRINGS_BENCH_AVX2 "Use /arch:AVX2 for the benchmark target" ON)
+option(SUBSTRINGS_BENCH_IPO "Enable interprocedural optimization for the benchmark target" ON)
+set(SUBSTRINGS_BENCH_OPTIMIZATION "full" CACHE STRING
+    "Benchmark release optimization: full (/O2;/Ob2;/Oi) or o2 (/O2)")
 
 add_executable(substrings_tests
     test_substrings.cpp
@@ -45,6 +52,67 @@ else()
         INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
     )
     target_link_libraries(substrings_tests PRIVATE -latomic)
+endif()
+
+add_executable(substrings_benchmarks
+    benchmark_substrings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Substrings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../EntropyCache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Matcher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../system.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../cli.cpp
+)
+
+target_include_directories(substrings_benchmarks PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../thirdpts/parallel-hashmap/parallel_hashmap
+    ${CMAKE_CURRENT_SOURCE_DIR}/../thirdpts/difflib/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../thirdpts/cxxopts/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../thirdpts/taskflow
+)
+
+target_compile_definitions(substrings_benchmarks PRIVATE
+    _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+)
+
+if(MSVC)
+    if(SUBSTRINGS_BENCH_OPTIMIZATION STREQUAL "o2")
+        target_compile_options(substrings_benchmarks PRIVATE
+            $<$<CONFIG:Release>:/O2>
+        )
+    else()
+        target_compile_options(substrings_benchmarks PRIVATE
+            $<$<CONFIG:Release>:/O2;/Ob2;/Oi>
+        )
+    endif()
+
+    if(SUBSTRINGS_BENCH_AVX2)
+        target_compile_options(substrings_benchmarks PRIVATE
+            $<$<CONFIG:Release>:/arch:AVX2>
+        )
+    endif()
+
+    target_compile_options(substrings_benchmarks PRIVATE
+        /EHsc
+        /W3
+        /permissive-
+    )
+
+    if(SUBSTRINGS_BENCH_IPO)
+        set_target_properties(substrings_benchmarks PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
+        )
+    endif()
+else()
+    target_compile_options(substrings_benchmarks PRIVATE
+        $<$<CONFIG:Release>:-O2;-DNDEBUG>
+        -Wall
+        -Wextra
+    )
+    set_target_properties(substrings_benchmarks PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
+    )
+    target_link_libraries(substrings_benchmarks PRIVATE -latomic)
 endif()
 
 add_test(NAME substrings_tests COMMAND substrings_tests)
