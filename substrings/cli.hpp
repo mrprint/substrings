@@ -36,6 +36,7 @@ extern unsigned skip, drop;
 extern bool ascii;
 extern bool nofilter;
 extern bool exact;
+extern substrings::IoPolicy io_policy;
 
 bool handle_args(int argc, char* argv[]);
 

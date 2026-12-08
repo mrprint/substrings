@@ -51,7 +51,8 @@ On Linux/macOS the path is `build-tests-release/substrings/tests/substrings_test
 - `top_w` and `top` ordering;
 - `calc_reserve`;
 - `EntropyCache` against direct Shannon entropy, including multiple window lengths;
-- concurrent `process_c()` counts against the single-threaded reference;
+- concurrent `process_c()` counts against the single-threaded reference, including `parallel`, `sequential` and `auto` I/O policies;
+- `sequential` I/O on an empty file;
 - `FastLog2` accuracy;
 - `Matcher`;
 - file splitting: `tune_on_size` and `slice`.
@@ -120,8 +121,9 @@ Modes:
 - `process` — single-thread `Substrings::process()` in memory.
 - `top` — `top_w()` sorting.
 - `matcher` — `Matcher::get_close_matches()` over the top candidates.
-- `concurrent` — `SubstringsConcurrent::process_c()` with taskflow.
+- `concurrent` — `SubstringsConcurrent::process_c()` with taskflow; `--io-policy auto|parallel|sequential` selects the I/O strategy.
 - `concurrent_top` — end-to-end `process_c()` plus `top_c()`, including the `Matcher` dedup pass; reports process, top, and total times.
+- `io_policies` — `process_c()` with all three I/O policies on the same file, for a direct comparison.
 - `reserve` — `process()` without reserve vs with `keys.reserve(expected_key_count)`.
 - `pool` — sweeps `top_w` candidate-pool sizes around `calc_reserve(top)` and measures the `Matcher` cost for each pool.
 - `threads` — concurrent processing with `--thread-factor`; `1.0`, `1.5`, `2.0`, `4.0` scale `hardware_concurrency()`.
@@ -133,7 +135,7 @@ Modes:
 - `all` — all CPU modes above for the given file. It does **not** include `io`.
 - `io` — optional I/O-only mode. It reads the same file but does no substring processing.
 
-Use `--nofilter` for raw enumeration, `--ascii` for the ASCII filter, `--quiet` to suppress the concurrent progress indicator, and `--thread-factor F` for the `threads` mode. Output reports min, median, max and mean time per run.
+Use `--nofilter` for raw enumeration, `--ascii` for the ASCII filter, `--quiet` to suppress the concurrent progress indicator, `--thread-factor F` for the `threads` mode, and `--io-policy auto|parallel|sequential` for the concurrent I/O strategy. Output reports min, median, max and mean time per run.
 
 ### Optional I/O mode
 
@@ -142,8 +144,16 @@ Use `--nofilter` for raw enumeration, `--ascii` for the ASCII filter, `--quiet` 
 - `--io-variant whole` — one `ifstream::read` for the whole file.
 - `--io-variant sequential` — one stream, sequential slice reads.
 - `--io-variant shared_mutex` — one shared stream guarded by a mutex.
-- `--io-variant open_per_chunk_mutex` — a stream opened per slice inside a mutex; this mirrors the current `process_c()` I/O path.
+- `--io-variant open_per_chunk_mutex` — a stream opened per slice inside a mutex; this is the historical baseline for the old `process_c()` I/O path.
 - `--io-variant own_stream` — each thread opens its own stream and reads its assigned slices without a mutex; `--io-pattern striped` or `contiguous` chooses the slice assignment.
+
+### I/O policy for `process_c()`
+
+`process_c()` has three I/O strategies, selected with `--io-policy`:
+
+- `parallel` — best for SSD/NVMe. Every worker owns a contiguous range of chunks and opens its own stream, so there is no shared I/O mutex.
+- `sequential` — best for HDD. One reader thread reads chunks in file order into a bounded prefetch queue; workers consume the queue and process chunks concurrently.
+- `auto` — detects whether the file is on a rotational device (Windows `DeviceIoControl`, Linux sysfs) and picks `sequential` for HDD and `parallel` otherwise. If detection is unavailable, it falls back to a chunk-size heuristic.
 
 Other options are `--slice BYTES`, `--threads N`, and `--cache warm|cold|none`. `warm` reads the file once before measuring; `cold` attempts cache eviction, which is only reliable on POSIX (`posix_fadvise`). On Windows it prints a warning, so a true cold measurement needs a fresh file or a run immediately after reboot. Throughput is reported as `median_mb_s`.
 

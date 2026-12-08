@@ -25,6 +25,9 @@
 #include <thread>
 #include <algorithm>
 #include <mutex>
+#include <deque>
+#include <condition_variable>
+#include <exception>
 #include <stdexcept>
 #include <taskflow/taskflow.hpp>
 #include <taskflow/algorithm/for_each.hpp>
@@ -140,7 +143,8 @@ generator_ns::generator<ResultEl> SubstringsConcurrent::top_c()
         co_yield i;
 }
 
-void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale, unsigned procs_count)
+void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale,
+                                     unsigned procs_count, IoPolicy io_policy)
 {
     TimeIt time_it("Calculation time is");
 
@@ -149,73 +153,226 @@ void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter
     const auto estms = tune_on_size(path, procs_count, static_cast<unsigned>(scale));
 
     ProgressIndicator indicator(estms.psize);
-    mutex iomtx, accmtx;
-    tf::Executor executor(estms.pool_size);
-    tf::Taskflow taskflow;
+    mutex accmtx;
 
     indicator.display(ProgressIndicator::Phase::Begin);
 
-    auto slci = slice(estms, maxl);
-    taskflow.for_each(slci.begin(), slci.end(),
-        [&, ascii](const pair<size_t, pair<size_t, size_t>>& rnginfo)
+    struct ChunkInfo
+    {
+        size_t index;
+        size_t start;
+        size_t end;
+        size_t start_limit;
+    };
+
+    struct PendingChunk
+    {
+        ChunkInfo chunk;
+        string data;
+    };
+
+    vector<ChunkInfo> chunks;
+    chunks.reserve(estms.psize);
+    for (const auto& [ino, rng] : slice(estms, maxl))
+    {
+        // Adjacent chunks share their boundary start position. A chunk that is
+        // not the last one counts only its own start positions, while the last
+        // chunk counts through the file's final (possibly short) window.
+        size_t start_limit = numeric_limits<size_t>::max();
+        if (estms.psize > 1)
         {
-            const auto& [ino, rng] = rnginfo;
-            const size_t rstart = rng.first;
-            const size_t rlength = rng.second - rstart;
+            if (ino == 0)
+                start_limit = estms.dv > maxl ? estms.dv - maxl : 0;
+            else if (ino + 1 < estms.psize)
+                start_limit = estms.dv;
+        }
+        chunks.push_back({ino, rng.first, rng.second, start_limit});
+    }
+
+    auto read_chunk = [&](ifstream& file, const ChunkInfo& chunk) -> string
+    {
+        const size_t length = chunk.end - chunk.start;
+        string tdata(length, '\0');
+        if (length == 0)
+            return tdata;
+
+        file.clear();
+        file.seekg(static_cast<streamoff>(chunk.start));
+        if (!file.read(tdata.data(), static_cast<streamsize>(length)))
+            throw runtime_error("Cannot read file: " + path);
+        return tdata;
+    };
+
+    auto process_chunk = [&](const ChunkInfo& chunk, string tdata)
+    {
+        SubstringsConcurrent subs(minl, maxl, to_skip, drop_volume, amount, exact);
+        subs.process(tdata, ascii, filter, chunk.start_limit);
+
+        {
+            scoped_lock lock(accmtx);
+            subs.accumulate(rkeys);
+            if (!exact && drop_volume && ++trunc_cnt >= TRUNC_EVERY)
+            {
+                trunc_cnt = 0;
+                truncate();
+            }
+        }
+
+        indicator.update(chunk.index);
+        indicator.display();
+    };
+
+    IoPolicy policy = io_policy;
+    if (policy == IoPolicy::Auto)
+    {
+        const DeviceType device = detect_device_type(path);
+        if (device == DeviceType::Rotational)
+            policy = IoPolicy::Sequential;
+        else if (device == DeviceType::NonRotational)
+            policy = IoPolicy::Parallel;
+        else if (estms.dv >= IO_PARALLEL_THRESHOLD ||
+                 estms.psize <= estms.pool_size)
+            policy = IoPolicy::Parallel;
+        else
+            policy = IoPolicy::Sequential;
+    }
+
+    const size_t worker_count =
+        max<size_t>(1, min<size_t>(static_cast<size_t>(estms.pool_size), chunks.size()));
+
+    if (policy == IoPolicy::Parallel)
+    {
+        // SSD/NVMe: every worker has its own stream and owns a contiguous range
+        // of chunks, so reads are independent and no I/O mutex is needed.
+        tf::Executor executor(worker_count);
+        tf::Taskflow taskflow;
+
+        taskflow.for_each_index(size_t{0}, worker_count, size_t{1}, [&](size_t worker)
+        {
+            const size_t begin = chunks.size() * worker / worker_count;
+            const size_t end = chunks.size() * (worker + 1) / worker_count;
+
+            ifstream file(path, ios::in | ios::binary);
+            if (!file)
+                throw runtime_error("Cannot open file: " + path);
+
+            for (size_t i = begin; i < end; ++i)
+                process_chunk(chunks[i], read_chunk(file, chunks[i]));
+        });
+
+        executor.run(taskflow).get();
+    }
+    else
+    {
+        // HDD: one reader reads chunks in file order, workers consume a bounded
+        // prefetch queue. I/O therefore stays sequential, but overlaps with CPU work.
+        const size_t queue_limit = min<size_t>(4, max<size_t>(2, worker_count));
+
+        mutex queue_mtx;
+        condition_variable queue_cv, space_cv;
+        deque<PendingChunk> queue;
+        bool done = false;
+        bool aborted = false;
+        exception_ptr reader_error;
+
+        thread reader([&]()
+        {
             try
             {
-                string tdata(rlength, '\0');
-                if (rlength != 0)
+                ifstream file(path, ios::in | ios::binary);
+                if (!file)
+                    throw runtime_error("Cannot open file: " + path);
+
+                for (const auto& chunk : chunks)
                 {
-                    scoped_lock lock(iomtx); // make file access sequential
-                    ifstream f(path, ios::in | ios::binary);
-                    if (!f)
-                        throw runtime_error("Cannot open file: " + path);
-                    f.seekg(static_cast<streamoff>(rstart));
-                    if (!f.read(tdata.data(), static_cast<streamsize>(rlength)))
-                        throw runtime_error("Cannot read file: " + path);
-                }
-
-                // Adjacent chunks share their boundary start position. A chunk that
-                // is not the last one counts only its own start positions, while the
-                // last chunk counts through the file's final (possibly short) window.
-                size_t start_limit = numeric_limits<size_t>::max();
-                if (estms.psize > 1) {
-                    if (ino == 0)
-                        start_limit = estms.dv > maxl ? estms.dv - maxl : 0;
-                    else if (ino + 1 < estms.psize)
-                        start_limit = estms.dv;
-                }
-
-                SubstringsConcurrent subs(minl, maxl, to_skip, drop_volume, amount, exact);
-                subs.process(tdata, ascii, filter, start_limit);
-
-                {
-                    scoped_lock lock(accmtx);
-                    subs.accumulate(rkeys);
-                    if (!exact && drop_volume && ++trunc_cnt >= TRUNC_EVERY) {
-                        trunc_cnt = 0;
-                        truncate();
+                    {
+                        unique_lock lock(queue_mtx);
+                        space_cv.wait(lock, [&]()
+                        {
+                            return queue.size() < queue_limit || aborted;
+                        });
+                        if (aborted)
+                            return;
                     }
+
+                    string tdata = read_chunk(file, chunk);
+
+                    {
+                        lock_guard lock(queue_mtx);
+                        if (aborted)
+                            return;
+                        queue.push_back({chunk, std::move(tdata)});
+                    }
+                    queue_cv.notify_one();
                 }
-                indicator.update(ino);
-                indicator.display();
+
+                {
+                    lock_guard lock(queue_mtx);
+                    done = true;
+                }
+                queue_cv.notify_all();
             }
-            catch (const exception& ex) {
-                cerr << "Exception occured: " << ex.what() << endl;
-                throw;
-            }
-            catch (...) {
-                cerr << "Unknown exception occured!" << endl;
-                throw;
+            catch (...)
+            {
+                {
+                    lock_guard lock(queue_mtx);
+                    reader_error = current_exception();
+                    done = true;
+                }
+                queue_cv.notify_all();
             }
         });
 
-    executor.run(taskflow).get();
+        tf::Executor executor(worker_count);
+        tf::Taskflow taskflow;
+
+        taskflow.for_each_index(size_t{0}, worker_count, size_t{1}, [&](size_t)
+        {
+            while (true)
+            {
+                PendingChunk item;
+                {
+                    unique_lock lock(queue_mtx);
+                    queue_cv.wait(lock, [&]()
+                    {
+                        return !queue.empty() || done || aborted;
+                    });
+                    if (queue.empty())
+                        break;
+
+                    item = std::move(queue.front());
+                    queue.pop_front();
+                }
+
+                space_cv.notify_one();
+                process_chunk(item.chunk, std::move(item.data));
+            }
+        });
+
+        try
+        {
+            executor.run(taskflow).get();
+        }
+        catch (...)
+        {
+            {
+                lock_guard lock(queue_mtx);
+                aborted = true;
+                done = true;
+            }
+            space_cv.notify_all();
+            queue_cv.notify_all();
+            reader.join();
+            throw;
+        }
+
+        reader.join();
+        if (reader_error)
+            rethrow_exception(reader_error);
+    }
 
     prune();
     indicator.display(ProgressIndicator::Phase::End);
-
 }
 
 void SubstringsConcurrent::accumulate(ReducedKeys& rkeys)

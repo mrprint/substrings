@@ -550,6 +550,43 @@ namespace
         std::filesystem::remove(path);
     }
 
+    void test_concurrent_io_policies()
+    {
+        const std::string data = "abcdefgabcdefgabcdefgabcdefgabcdefgabc";
+        const auto path = make_temp_file(data);
+        const auto expected = reference_counts(data, 4, 6, 1, false);
+
+        const std::array<std::pair<IoPolicy, const char*>, 3> policies = {
+            std::pair{IoPolicy::Parallel, "parallel"},
+            std::pair{IoPolicy::Sequential, "sequential"},
+            std::pair{IoPolicy::Auto, "auto"}
+        };
+
+        for (const auto& [policy, name] : policies)
+        {
+            InspectableConcurrent subs(4, 6, 1, 0, 100);
+            subs.process_c(path.string(), false, false, 1, 3, policy);
+            check(same_reduced(subs.reduced(), expected),
+                  std::string("process_c() matches reference for I/O policy ") + name);
+        }
+
+        const auto empty_path = make_temp_file(std::string());
+        InspectableConcurrent empty_subs(4, 6, 1, 0, 100);
+        empty_subs.process_c(empty_path.string(), false, false, 1, 3, IoPolicy::Sequential);
+        check(empty_subs.reduced().empty(),
+              "sequential I/O handles an empty file");
+
+        const auto short_path = make_temp_file(std::string("abc"));
+        InspectableConcurrent short_subs(4, 6, 1, 0, 100);
+        short_subs.process_c(short_path.string(), false, false, 1, 3, IoPolicy::Sequential);
+        check(short_subs.reduced().empty(),
+              "sequential I/O handles a file shorter than minl");
+
+        std::filesystem::remove(path);
+        std::filesystem::remove(empty_path);
+        std::filesystem::remove(short_path);
+    }
+
     void test_tune_on_size()
     {
         const auto path_300 = make_temp_file(300);
@@ -694,12 +731,12 @@ namespace
         const auto path = make_temp_file(data);
 
         InspectableConcurrent fast(2, 2, 1, 1, 100, false);
-        fast.process_c(path.string(), false, false, 1, 2);
+        fast.process_c(path.string(), false, false, 1, 2, IoPolicy::Parallel);
         check(fast.reduced().find("ab") == fast.reduced().end(),
               "fast mode filters a key that is rare in every chunk");
 
         InspectableConcurrent exact(2, 2, 1, 0, 100, true);
-        exact.process_c(path.string(), false, false, 1, 2);
+        exact.process_c(path.string(), false, false, 1, 2, IoPolicy::Parallel);
         const auto it = exact.reduced().find("ab");
         check(it != exact.reduced().end() && it->second == 2,
               "exact mode keeps a key that is rare per chunk but common globally");
@@ -776,6 +813,7 @@ namespace
 
         test_concurrent_counts();
         test_concurrent_drop_modes();
+        test_concurrent_io_policies();
         test_tune_on_size();
         test_slice_single_chunk();
         test_slice_two_chunks();

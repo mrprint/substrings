@@ -75,6 +75,7 @@ namespace
         unsigned threads = 0;
         std::string cache = "warm";
         double thread_factor = 2.0;
+        IoPolicy io_policy = IoPolicy::Auto;
     };
 
     struct Stats
@@ -342,7 +343,9 @@ namespace
                 file,
                 options.ascii,
                 options.filter,
-                static_cast<unsigned>(options.scale));
+                static_cast<unsigned>(options.scale),
+                0,
+                options.io_policy);
         });
 
         if (options.quiet)
@@ -387,7 +390,9 @@ namespace
                 file,
                 options.ascii,
                 options.filter,
-                static_cast<unsigned>(options.scale));
+                static_cast<unsigned>(options.scale),
+                0,
+                options.io_policy);
             const auto processed = std::chrono::high_resolution_clock::now();
 
             std::size_t count = 0;
@@ -414,6 +419,47 @@ namespace
         print_row("concurrent_process_c", file_size, process_stats);
         print_row("concurrent_top_c", file_size, top_stats, result_count);
         print_row("concurrent_end_to_end", file_size, total_stats, result_count);
+    }
+
+    void bench_io_policies(const std::string& file, const Options& options)
+    {
+        const std::size_t file_size =
+            static_cast<std::size_t>(std::filesystem::file_size(file));
+
+        const std::array<std::pair<IoPolicy, const char*>, 3> policies = {
+            std::pair{IoPolicy::Auto, "auto"},
+            std::pair{IoPolicy::Parallel, "parallel"},
+            std::pair{IoPolicy::Sequential, "sequential"}
+        };
+
+        for (const auto& [policy, name] : policies)
+        {
+            std::ostringstream sink;
+            std::streambuf* old_cerr = std::cerr.rdbuf();
+            if (options.quiet)
+                std::cerr.rdbuf(sink.rdbuf());
+
+            const Stats stats = measure(options.repeats, [&] {
+                SubstringsConcurrent subs(
+                    options.minl,
+                    options.maxl,
+                    options.skip,
+                    options.drop,
+                    options.top);
+                subs.process_c(
+                    file,
+                    options.ascii,
+                    options.filter,
+                    static_cast<unsigned>(options.scale),
+                    0,
+                    policy);
+            });
+
+            if (options.quiet)
+                std::cerr.rdbuf(old_cerr);
+
+            print_row(std::string("concurrent_io_") + name, file_size, stats);
+        }
     }
 
     Result sorted_with_pool(const Keys& keys, std::size_t pool)
@@ -542,7 +588,8 @@ namespace
                 options.ascii,
                 options.filter,
                 static_cast<unsigned>(options.scale),
-                requested);
+                requested,
+                options.io_policy);
             reduced = subs.reduced_size();
         });
 
@@ -777,7 +824,9 @@ namespace
                     file,
                     options.ascii,
                     options.filter,
-                    static_cast<unsigned>(options.scale));
+                    static_cast<unsigned>(options.scale),
+                    0,
+                    options.io_policy);
                 const auto processed = std::chrono::high_resolution_clock::now();
 
                 reduced = subs.reduced_size();
@@ -1111,9 +1160,9 @@ namespace
                     << "[--scale N] [--repeat N] [--ascii] [--nofilter] [--quiet]\n"
                     << "       [--io-variant <variant>] [--io-pattern striped|contiguous] "
                     << "[--slice BYTES] [--threads N] [--cache warm|cold|none] "
-                    << "[--thread-factor F]\n"
+                    << "[--thread-factor F] [--io-policy auto|parallel|sequential]\n"
                     << "Modes: log2, entropy, process, top, matcher, concurrent, "
-                    << "concurrent_top, reserve, pool, threads, lengths, "
+                    << "concurrent_top, io_policies, reserve, pool, threads, lengths, "
                     << "entropy_variants, ascii_filter, truncate, process_file, "
                     << "io, all\n"
                     << "I/O variants: whole, sequential, shared_mutex, "
@@ -1208,6 +1257,20 @@ namespace
                     throw std::runtime_error("--thread-factor requires a value");
                 options.thread_factor = std::stod(argv[++i]);
             }
+            else if (arg == "--io-policy")
+            {
+                if (i + 1 >= argc)
+                    throw std::runtime_error("--io-policy requires a value");
+                const std::string value = argv[++i];
+                if (value == "auto")
+                    options.io_policy = IoPolicy::Auto;
+                else if (value == "parallel")
+                    options.io_policy = IoPolicy::Parallel;
+                else if (value == "sequential")
+                    options.io_policy = IoPolicy::Sequential;
+                else
+                    throw std::runtime_error("unknown --io-policy: " + value);
+            }
             else if (arg == "--repeat")
             {
                 if (i + 1 >= argc)
@@ -1276,6 +1339,7 @@ namespace
             options.mode == "matcher" ||
             options.mode == "concurrent" ||
             options.mode == "concurrent_top" ||
+            options.mode == "io_policies" ||
             options.mode == "reserve" ||
             options.mode == "pool" ||
             options.mode == "threads" ||
@@ -1304,6 +1368,7 @@ namespace
             options.mode == "matcher" ||
             options.mode == "concurrent" ||
             options.mode == "concurrent_top" ||
+            options.mode == "io_policies" ||
             options.mode == "reserve" ||
             options.mode == "pool" ||
             options.mode == "threads" ||
@@ -1365,6 +1430,9 @@ namespace
 
         if (options.mode == "concurrent_top" || options.mode == "all")
             bench_concurrent_top(options.file, options);
+
+        if (options.mode == "io_policies" || options.mode == "all")
+            bench_io_policies(options.file, options);
     }
 }
 

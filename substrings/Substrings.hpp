@@ -53,6 +53,16 @@ namespace substrings
     constexpr auto WORK_MEM_DIV = 3u;
     constexpr auto KEYS_MEM_DIV = 5u;
     constexpr auto DFLT_SCALE = 8u;
+    constexpr auto IO_PARALLEL_THRESHOLD = 1u << 20;
+
+    // Parallel is best for SSD/NVMe: each worker reads its own contiguous range.
+    // Sequential is best for HDD: one reader reads chunks in file order and workers
+    // consume a bounded prefetch queue. Auto uses the chunk size as the heuristic.
+    enum class IoPolicy {
+        Auto,
+        Parallel,
+        Sequential
+    };
 
     using Data = std::string;
     using DataView = std::string_view;
@@ -119,7 +129,7 @@ namespace substrings
     public:
         SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount, bool exact = false);
         virtual ~SubstringsConcurrent();
-        void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0);
+        void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0, IoPolicy io_policy = IoPolicy::Auto);
         generator_ns::generator<ResultEl> top_c();
     protected:
         size_t calc_reserve() const

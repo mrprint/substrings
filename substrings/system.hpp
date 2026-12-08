@@ -24,4 +24,11 @@
 
 #include <string>
 
+enum class DeviceType {
+    Unknown,
+    Rotational,
+    NonRotational
+};
+
 std::size_t get_ram_size();
+DeviceType detect_device_type(const std::string& path);

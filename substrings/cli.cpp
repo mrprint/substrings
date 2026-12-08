@@ -42,6 +42,7 @@ unsigned skip, drop;
 bool ascii;
 bool nofilter;
 bool exact;
+substrings::IoPolicy io_policy = substrings::IoPolicy::Auto;
 
 bool handle_args(int argc, char* argv[])
 {
@@ -56,7 +57,8 @@ bool handle_args(int argc, char* argv[])
         ("a,ascii", "Search for ascii strings only", cxxopts::value<bool>()->default_value("false"))
         ("f,nofilter", "Do not prefilter by entropy index", cxxopts::value<bool>()->default_value("false"))
         ("e,exact", "Exact mode: implies --skip 1, --drop 0 and --nofilter", cxxopts::value<bool>()->default_value("false"))
-        ("s,scale", "Multi-threaded load scaling factor. Using 0 means trying to calculate it heuristically", cxxopts::value<int64_t>()->default_value("0"));
+        ("s,scale", "Multi-threaded load scaling factor. Using 0 means trying to calculate it heuristically", cxxopts::value<int64_t>()->default_value("0"))
+        ("io-policy", "I/O policy: auto, parallel or sequential", cxxopts::value<string>()->default_value("auto"));
 
     auto print_desc = [&]() { cerr << options.help() << endl; };
 
@@ -92,6 +94,18 @@ bool handle_args(int argc, char* argv[])
             skip = 1;
             drop = 0;
             nofilter = true;
+        }
+
+        const string policy = result["io-policy"].as<string>();
+        if (policy == "auto")
+            io_policy = substrings::IoPolicy::Auto;
+        else if (policy == "parallel")
+            io_policy = substrings::IoPolicy::Parallel;
+        else if (policy == "sequential")
+            io_policy = substrings::IoPolicy::Sequential;
+        else {
+            print_desc();
+            return false;
         }
 
         const auto max_unsigned = static_cast<std::int64_t>(numeric_limits<unsigned>::max());

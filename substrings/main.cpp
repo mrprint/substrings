@@ -46,7 +46,7 @@ int main(int argc, char* argv[])
 
         SubstringsConcurrent subs(lmin, lmax, skip, drop, top, exact);
 #if !defined(_DEBUG) && !defined(DEBUG)
-        subs.process_c(input_file, ascii, !nofilter, scale);
+        subs.process_c(input_file, ascii, !nofilter, scale, 0, io_policy);
         for (auto&& [key, value] : subs.top_c())
         {
             cout << value << " \t" << absl::CHexEscape(key) << '\n';

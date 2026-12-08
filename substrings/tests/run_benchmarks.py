@@ -233,6 +233,24 @@ def make_io_steps(exe: Path, repeat: int, quiet: bool) -> list[tuple[str, list[s
             )
         )
 
+        steps.append(
+            (
+                f"{name}:io_policies",
+                command(exe, ["--mode", "io_policies", "--file", str(path), "--repeat", str(repeat)]
+                        + (["--quiet"] if quiet else [])),
+            )
+        )
+
+        for policy in ("auto", "parallel", "sequential"):
+            steps.append(
+                (
+                    f"{name}:concurrent:{policy}",
+                    command(exe, ["--mode", "concurrent", "--file", str(path),
+                                  "--io-policy", policy, "--repeat", str(repeat)]
+                            + (["--quiet"] if quiet else [])),
+                )
+            )
+
         for slice_size in (1048576, 4194304):
             steps.append(
                 (
