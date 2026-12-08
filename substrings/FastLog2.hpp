@@ -25,6 +25,8 @@
 #include <cmath>
 #include <array>
 #include <bit>
+#include <cstdint>
+#include <limits>
 
 namespace myfastmath
 {
@@ -47,11 +49,17 @@ namespace myfastmath
             }
         }
 
-        float log2(float x) { // x>0
-            auto t = std::bit_cast<std::int32_t>(x);
-            int exp = (t >> 23) - 0x7f;
-            int mantissa = (t >> (23 - Log2PrecisionLevel)) & (Log2TableSize - 1);
-            return exp + log_table[mantissa];
+        float log2(float x) const { // x>0
+            static_assert(sizeof(float) == sizeof(std::uint32_t));
+            static_assert(std::numeric_limits<float>::is_iec559,
+                          "FastLog2 requires IEEE-754 binary32 floats");
+            if (!(x > 0.0f))
+                return std::numeric_limits<float>::quiet_NaN();
+
+            const auto bits = std::bit_cast<std::uint32_t>(x);
+            const int exp = static_cast<int>(bits >> 23) - 0x7f;
+            const int mantissa = static_cast<int>((bits >> (23 - Log2PrecisionLevel)) & (Log2TableSize - 1));
+            return static_cast<float>(exp) + log_table[mantissa];
         }
     };
 
@@ -68,11 +76,17 @@ namespace myfastmath
             }
         }
 
-        double log2(double x) { // x>0
-            auto t = std::bit_cast<std::int64_t>(x);
-            int exp = (t >> 52) - 0x3ff;
-            int mantissa = (t >> (52 - Log2PrecisionLevel)) & (Log2TableSize - 1);
-            return exp + log_table[mantissa];
+        double log2(double x) const { // x>0
+            static_assert(sizeof(double) == sizeof(std::uint64_t));
+            static_assert(std::numeric_limits<double>::is_iec559,
+                          "FastLog2 requires IEEE-754 binary64 doubles");
+            if (!(x > 0.0))
+                return std::numeric_limits<double>::quiet_NaN();
+
+            const auto bits = std::bit_cast<std::uint64_t>(x);
+            const int exp = static_cast<int>(bits >> 52) - 0x3ff;
+            const int mantissa = static_cast<int>((bits >> (52 - Log2PrecisionLevel)) & (Log2TableSize - 1));
+            return static_cast<double>(exp) + log_table[mantissa];
         }
     };
 }

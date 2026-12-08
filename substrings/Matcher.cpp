@@ -21,6 +21,7 @@
 // THE SOFTWARE.
 
 #include <algorithm>
+#include <ranges>
 #include "Matcher.hpp"
 
 #define DIFFLIB_ENABLE_EXTERN_MACROS
@@ -49,6 +50,17 @@ bool Matcher::get_close_matches(substrings::DataView str)
     auto matcher = difflib::MakeSequenceMatcher(substrings::DataView(), str);
     for (const auto& i : data | views::reverse)
     {
+        // ratio() = 2 * matches / (len1 + len2) <= 2 * min(len1, len2) / (len1 + len2).
+        // If that upper bound is below the threshold, the full comparison is pointless.
+        const std::size_t total = str.size() + i.size();
+        if (total == 0)
+            continue;
+        const double upper_bound =
+            2.0 * static_cast<double>(std::min(str.size(), i.size())) /
+            static_cast<double>(total);
+        if (upper_bound < ratio)
+            continue;
+
         matcher.set_seq1(i);
         if (matcher.ratio() >= ratio)
             return true;

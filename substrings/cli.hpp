@@ -22,8 +22,10 @@
 
 #pragma once
 
-#include <string>
+#include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <string>
 #include "Substrings.hpp"
 
 extern std::string input_file;
@@ -33,6 +35,7 @@ extern std::int64_t scale;
 extern unsigned skip, drop;
 extern bool ascii;
 extern bool nofilter;
+extern bool exact;
 
 bool handle_args(int argc, char* argv[]);
 

@@ -73,6 +73,7 @@ if(MSVC)
             "_MBCS"
         ">"
         "_CONSOLE"
+        "_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
     )
 else()
     target_compile_definitions(${PROJECT_NAME} PRIVATE

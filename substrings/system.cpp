@@ -34,20 +34,29 @@ using namespace std;
 
 size_t get_ram_size()
 {
-    MEMORYSTATUSEX statex{};
-    statex.dwLength = sizeof(statex);
-    GlobalMemoryStatusEx(&statex);
-    return statex.ullTotalPhys;
+    // Cached: the value is queried once per SubstringsConcurrent construction,
+    // and those constructions can run in parallel worker threads.
+    static const size_t ram_size = []() -> size_t {
+        MEMORYSTATUSEX statex{};
+        statex.dwLength = sizeof(statex);
+        if (!GlobalMemoryStatusEx(&statex))
+            return 0;
+        return static_cast<size_t>(statex.ullTotalPhys);
+    }();
+    return ram_size;
 }
 
 #else
 
 size_t get_ram_size()
 {
-    struct sysinfo sys_info;
-    if (sysinfo(&sys_info) != -1)
+    static const size_t ram_size = []() -> size_t {
+        struct sysinfo sys_info;
+        if (sysinfo(&sys_info) == -1)
+            return 0;
         return static_cast<size_t>(sys_info.totalram) * sys_info.mem_unit;
-    return 0;
+    }();
+    return ram_size;
 }
 
 #endif

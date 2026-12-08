@@ -31,62 +31,123 @@ constexpr auto RESTORE_PER = 1000;
 
 myfastmath::Log2<float> fastlog2;
 
-EntropyCache::EntropyCache() :
-    freqs{},
-    entropy(0.0f),
-    cstart(numeric_limits<size_t>::max()),
-    clength(numeric_limits<size_t>::max()),
-    counter(0),
-    chr(0)
-{}
+EntropyCache::EntropyCache(bool exact_) : exact(exact_)
+{
+    legacy.start = numeric_limits<size_t>::max();
+    legacy.length = numeric_limits<size_t>::max();
+}
 
-EntropyCache::~EntropyCache() {}
+EntropyCache::~EntropyCache() = default;
 
 float EntropyCache::estimate(DataView data, size_t start, unsigned length)
 {
-    bool need_save = counter % RESTORE_PER == 0;
-    if (start - cstart == 1 && length == clength && !need_save) [[unlikely]] {
-        ++counter;
-        {
-            auto& tfrq = freqs[chr];
-            if (tfrq.freq > 0) [[unlikely]] {
-                entropy += tfrq.entropy;
-                tfrq.freq--;
-                if (tfrq.freq > 0) [[likely]] {
-                    float te = calculate(tfrq.freq, clength);
-                    tfrq.entropy = te;
-                    entropy -= te;
+    const size_t len = static_cast<size_t>(length);
+    if (len == 0)
+        return 0.0f;
+
+    if (!exact) {
+        // Historical single-state cache. It slides only when the same length
+        // is used consecutively; otherwise it recomputes, which is slower for
+        // several lengths but much cheaper in memory.
+        State& state = legacy;
+
+        const bool need_save = state.counter % RESTORE_PER == 0;
+        const bool can_slide =
+            !need_save &&
+            state.length == len &&
+            state.start != numeric_limits<size_t>::max() &&
+            start == state.start + 1 &&
+            data.size() >= 2;
+
+        if (can_slide) {
+            ++state.counter;
+
+            auto& out = state.freqs[state.chr];
+            if (out.freq > 0) {
+                state.entropy += out.entropy;
+                out.freq--;
+                if (out.freq > 0) {
+                    out.entropy = calculate(out.freq, len);
+                    state.entropy -= out.entropy;
                 }
-                else [[unlikely]] {
-                    tfrq.entropy = 0.0;
+                else {
+                    out.entropy = 0.0f;
                 }
             }
+
+            auto& in = state.freqs[static_cast<uint8_t>(data.back())];
+            if (in.freq > 0)
+                state.entropy += in.entropy;
+            in.freq++;
+            in.entropy = calculate(in.freq, len);
+            state.entropy -= in.entropy;
+
+            state.chr = static_cast<uint8_t>(data[0]);
+            state.start = start;
+            return state.entropy;
         }
-        {
-            auto& tfrq = freqs[static_cast<uint8_t>(data.back())];
-            if (tfrq.freq > 0) [[unlikely]] {
-                entropy += tfrq.entropy;
+
+        if (start > state.start || state.start == numeric_limits<size_t>::max()) {
+            ++state.counter;
+            state.entropy = shannon_entropy_save(data, state);
+            state.start = start;
+            state.length = len;
+            state.chr = data.empty() ? 0 : static_cast<uint8_t>(data[0]);
+            return state.entropy;
+        }
+
+        return shannon_entropy(data);
+    }
+
+    if (states.size() <= len)
+        states.resize(len + 1);
+    State& state = states[len];
+
+    const bool need_save = state.counter % RESTORE_PER == 0;
+    const bool can_slide =
+        !need_save &&
+        state.length == len &&
+        state.start != numeric_limits<size_t>::max() &&
+        start == state.start + 1 &&
+        data.size() >= 2;
+
+    if (can_slide) {
+        ++state.counter;
+
+        // Remove the character that left the previous window.
+        auto& out = state.freqs[state.chr];
+        if (out.freq > 0) {
+            state.entropy += out.entropy;
+            out.freq--;
+            if (out.freq > 0) {
+                out.entropy = calculate(out.freq, len);
+                state.entropy -= out.entropy;
             }
-            tfrq.freq++;
-            float te = calculate(tfrq.freq, clength);
-            tfrq.entropy = te;
-            entropy -= te;
+            else {
+                out.entropy = 0.0f;
+            }
         }
-        chr = data[0];
-        cstart++;
+
+        // Add the character that entered the current window.
+        auto& in = state.freqs[static_cast<uint8_t>(data.back())];
+        if (in.freq > 0)
+            state.entropy += in.entropy;
+        in.freq++;
+        in.entropy = calculate(in.freq, len);
+        state.entropy -= in.entropy;
+
+        state.chr = static_cast<uint8_t>(data[0]);
+        state.start = start;
     }
-    else [[likely]] {
-        if (start > cstart || cstart == numeric_limits<size_t>::max()) {
-            ++counter;
-            entropy = shannon_entropy_save(data);
-            cstart = start;
-            clength = length;
-        }
-        else {
-            return shannon_entropy(data);
-        }
+    else {
+        ++state.counter;
+        state.entropy = shannon_entropy_save(data, state);
+        state.start = start;
+        state.length = len;
+        state.chr = data.empty() ? 0 : static_cast<uint8_t>(data[0]);
     }
-    return entropy;
+
+    return state.entropy;
 }
 
 float EntropyCache::shannon_entropy(DataView data)
@@ -107,21 +168,25 @@ float EntropyCache::shannon_entropy(DataView data)
     return ent;
 }
 
-float EntropyCache::shannon_entropy_save(DataView data)
+float EntropyCache::shannon_entropy_save(DataView data, State& state)
 {
     float ent = 0.0;
-    freqs = {};
-    chr = data[0];
+    state.freqs = {};
+    state.chr = 0;
 
-    if (data.length() < 2) [[unlikely]] {
+    if (data.empty()) [[unlikely]]
         return ent;
-    }
+
+    state.chr = static_cast<uint8_t>(data[0]);
+    if (data.length() < 2) [[unlikely]]
+        return ent;
+
     auto size = static_cast<float>(data.length());
     for (uint8_t c : data) [[likely]]
-        freqs[c].freq++;
-    for (unsigned i = 0; i < freqs.size(); ++i)
+        state.freqs[c].freq++;
+    for (unsigned i = 0; i < state.freqs.size(); ++i)
     {
-        auto& tfrq = freqs[i];
+        auto& tfrq = state.freqs[i];
         if (tfrq.freq != 0) [[unlikely]] {
             tfrq.entropy = calculate(tfrq.freq, size);
             ent -= tfrq.entropy;

@@ -20,8 +20,15 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-#include <iostream>
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <format>
 #include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <system_error>
 #include <cxxopts.hpp>
 #include "cli.hpp"
 
@@ -34,6 +41,7 @@ std::int64_t scale;
 unsigned skip, drop;
 bool ascii;
 bool nofilter;
+bool exact;
 
 bool handle_args(int argc, char* argv[])
 {
@@ -47,6 +55,7 @@ bool handle_args(int argc, char* argv[])
         ("d,drop", format("Maximal volume of occurences to not accumulate ( 0 <= x < {} )", numeric_limits<unsigned>::max()), cxxopts::value<unsigned>()->default_value("1"))
         ("a,ascii", "Search for ascii strings only", cxxopts::value<bool>()->default_value("false"))
         ("f,nofilter", "Do not prefilter by entropy index", cxxopts::value<bool>()->default_value("false"))
+        ("e,exact", "Exact mode: implies --skip 1, --drop 0 and --nofilter", cxxopts::value<bool>()->default_value("false"))
         ("s,scale", "Multi-threaded load scaling factor. Using 0 means trying to calculate it heuristically", cxxopts::value<int64_t>()->default_value("0"));
 
     auto print_desc = [&]() { cerr << options.help() << endl; };
@@ -63,9 +72,39 @@ bool handle_args(int argc, char* argv[])
         drop = result["drop"].as<unsigned>();
         ascii = result["ascii"].as<bool>();
         nofilter = result["nofilter"].as<bool>();
+        exact = result["exact"].as<bool>();
         scale = result["scale"].as<int64_t>();
 
-        if (input_file.empty() || top < 1 || lmin < 7 || lmax < lmin || skip < 1) {
+        if (exact) {
+            // Exact mode needs every length, every occurrence, and no entropy
+            // prefilter. Explicit conflicting values are rejected rather than
+            // silently ignored.
+            if (result.count("skip") > 0 && skip != 1u) {
+                cerr << "error: --exact requires --skip 1\n";
+                print_desc();
+                return false;
+            }
+            if (result.count("drop") > 0 && drop != 0u) {
+                cerr << "error: --exact requires --drop 0\n";
+                print_desc();
+                return false;
+            }
+            skip = 1;
+            drop = 0;
+            nofilter = true;
+        }
+
+        const auto max_unsigned = static_cast<std::int64_t>(numeric_limits<unsigned>::max());
+        std::error_code ec;
+        const bool regular_file = filesystem::is_regular_file(input_file, ec);
+        if (input_file.empty() ||
+            ec ||
+            !regular_file ||
+            top < 1 || top > max_unsigned ||
+            lmin < 7 || lmax < lmin || lmax > max_unsigned ||
+            skip < 1 ||
+            scale < 0 || scale > max_unsigned)
+        {
             print_desc();
             return false;
         }

@@ -3,6 +3,10 @@
 It was originally intended for crash dump analysis, so the values ​​obtained are approximate.
 However, you can ask the tool to be more precise.
 
+Fast mode is the default. Exact mode is enabled with `--exact`; it implies
+`--skip 1`, `--drop 0` and `--nofilter`. Explicit `--skip` or `--drop` values
+that contradict exact mode are rejected instead of silently ignored.
+
 You require a c++ compiler with standard 23's generator support, e.g. g++14 or higher.
 
 #### Usage

@@ -44,7 +44,7 @@ int main(int argc, char* argv[])
         if (!handle_args(argc, argv))
             return 1;
 
-        SubstringsConcurrent subs(lmin, lmax, skip, drop, top);
+        SubstringsConcurrent subs(lmin, lmax, skip, drop, top, exact);
 #if !defined(_DEBUG) && !defined(DEBUG)
         subs.process_c(input_file, ascii, !nofilter, scale);
         for (auto&& [key, value] : subs.top_c())
@@ -64,9 +64,11 @@ int main(int argc, char* argv[])
     }
     catch (const exception &ex) {
         cerr << "Exception occured: " << ex.what() << endl;
+        return 2;
     }
     catch (...) {
         cerr << "Unknown exception occured!" << endl;
+        return 2;
     }
     return 0;
 }

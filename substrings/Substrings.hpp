@@ -28,6 +28,10 @@
 #include <ranges>
 #include <algorithm>
 #include <filesystem>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <utility>
 
 #if defined(_MSC_BUILD)
 #include <experimental/generator>
@@ -66,15 +70,18 @@ namespace substrings
         Result result;
         std::size_t minl, maxl;
         unsigned to_skip;
+        bool exact;
     public:
-        Substrings(std::size_t minl, std::size_t maxl, unsigned to_skip);
+        Substrings(std::size_t minl, std::size_t maxl, unsigned to_skip, bool exact = false);
         virtual ~Substrings();
         void process_file(const std::string& path, bool ascii = false, bool filter = true);
-        void process(DataView data, bool ascii = false, bool filter = true);
+        void process(DataView data, bool ascii = false, bool filter = true,
+                     std::size_t start_limit = std::numeric_limits<std::size_t>::max());
         auto top(std::size_t amount)
         {
             top_w(result, keys, amount);
-            return std::ranges::subrange(result.begin(), result.begin() + amount); // for removing
+            const std::size_t n = std::min(amount, result.size());
+            return std::ranges::subrange(result.begin(), result.begin() + n); // for removing
         }
     protected:
         static bool is_ascii(DataView data)
@@ -83,6 +90,8 @@ namespace substrings
         }
         size_t calc_reserve(std::size_t amount) const
         {
+            if (amount == 0 || to_skip == 0)
+                return 0;
             return amount * maxl * (maxl - minl + 1) / to_skip;
         }
         void top_w(auto& result, const auto& keys, std::size_t amount)
@@ -108,7 +117,7 @@ namespace substrings
         unsigned drop_volume;
         unsigned trunc_cnt;
     public:
-        SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount);
+        SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount, bool exact = false);
         virtual ~SubstringsConcurrent();
         void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0);
         generator_ns::generator<ResultEl> top_c();
@@ -118,19 +127,23 @@ namespace substrings
             return Substrings::calc_reserve(amount);
         }
         void accumulate(ReducedKeys& rkeys);
+        void prune();
         Estimations tune_on_size(const std::string& path, unsigned pool_size, unsigned scale);
         void truncate();
+        // Returns (index, {start, end}) pairs. Each chunk owns the start positions
+        // [start, next_start) and contains full windows for them, so adjacent chunks
+        // overlap in data but never in counted windows.
         static auto slice(const Estimations estm, std::size_t maxl)
         {
+            const std::size_t fsize = estm.psize * estm.dv + estm.md;
             return std::views::iota(static_cast<std::size_t>(0), estm.psize)
                 | std::views::transform(
-                    [=](auto i)
+                    [=](std::size_t i)
                     {
-                        return std::pair<std::size_t, std::pair<std::size_t, std::size_t>>{
-                            i,
-                            { (i == 0u) ? i * estm.dv : i * estm.dv - maxl,
-                                (i < estm.psize - 1u) ? ((i == 0u) ? estm.dv : estm.dv + maxl) : estm.dv + maxl + estm.md }
-                        };
+                        const std::size_t block_start = i * estm.dv;
+                        const std::size_t start = (i == 0) ? 0 : block_start - std::min(maxl, block_start);
+                        const std::size_t end = (i + 1 == estm.psize) ? fsize : block_start + estm.dv;
+                        return std::pair<std::size_t, std::pair<std::size_t, std::size_t>>{i, {start, end}};
                     });
         }
     };

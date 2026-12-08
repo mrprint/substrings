@@ -24,6 +24,10 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <vector>
 #include "Substrings.hpp"
 #include "FastLog2.hpp"
 
@@ -34,25 +38,35 @@ class EntropyCache final
 protected:
 
     struct Item {
-        float entropy;
-        unsigned freq;
+        float entropy = 0.0f;
+        unsigned freq = 0;
     };
 
-    std::array<Item, 256> freqs;
-    float entropy;
-    size_t cstart, clength;
-    size_t counter;
-    uint8_t chr;
+    // Exact mode keeps one rolling state per window length. Fast mode keeps
+    // the historical single state, which may recompute for every length switch
+    // but uses much less memory.
+    struct State {
+        std::array<Item, 256> freqs{};
+        float entropy = 0.0f;
+        std::size_t start = std::numeric_limits<std::size_t>::max();
+        std::size_t length = 0;
+        std::size_t counter = 0;
+        std::uint8_t chr = 0;
+    };
+
+    bool exact;
+    State legacy;
+    std::vector<State> states;
+
 public:
-    EntropyCache();
+    explicit EntropyCache(bool exact = false);
     ~EntropyCache();
     float estimate(substrings::DataView data, std::size_t start, unsigned length);
 protected:
     float shannon_entropy(substrings::DataView data);
-    float shannon_entropy_save(substrings::DataView data);
+    float shannon_entropy_save(substrings::DataView data, State& state);
     float calculate(std::size_t freq, auto length) {
         float frq = freq / static_cast<float>(length);
         return frq * fastlog2.log2(frq); // std::log(frq) / std::log(2.0) // std::log2 is too slow
     }
 };
-

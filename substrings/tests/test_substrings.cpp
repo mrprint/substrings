@@ -138,6 +138,11 @@ namespace
     {
         using SubstringsConcurrent::SubstringsConcurrent;
 
+        const ReducedKeys& reduced() const
+        {
+            return rkeys;
+        }
+
         auto tune(const std::string& path, unsigned pool_size, unsigned scale)
         {
             return tune_on_size(path, pool_size, scale);
@@ -169,6 +174,32 @@ namespace
         const std::string data(size, '\0');
         file.write(data.data(), static_cast<std::streamsize>(data.size()));
         return path;
+    }
+
+    std::filesystem::path make_temp_file(const std::string& data)
+    {
+        const auto path =
+            std::filesystem::temp_directory_path() /
+            ("substrings_test_content_" + std::to_string(data.size()) + ".bin");
+
+        std::ofstream file(path, std::ios::binary);
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        return path;
+    }
+
+    bool same_reduced(const ReducedKeys& actual,
+                      const std::map<std::string, std::size_t>& expected)
+    {
+        if (actual.size() != expected.size())
+            return false;
+
+        for (const auto& [key, value] : actual)
+        {
+            const auto it = expected.find(key);
+            if (it == expected.end() || it->second != value)
+                return false;
+        }
+        return true;
     }
 
     void test_process_all_starts()
@@ -394,6 +425,10 @@ namespace
 
         const auto result = subs.top(2);
         check(result.size() == 2, "top() returns the requested amount when enough keys exist");
+
+        const auto all = subs.top(100);
+        check(all.size() == subs.all_keys().size(),
+              "top() does not return more elements than the key map has");
     }
 
     void test_reserve()
@@ -438,6 +473,26 @@ namespace
         }
     }
 
+    void test_entropy_cache_lengths()
+    {
+        std::string data = "aaaaabbbbbcccccdddddeeeee";
+        EntropyCache cache;
+        const unsigned lengths[] = {3, 5, 6};
+
+        for (std::size_t start = 0; start + 6 <= data.size(); ++start)
+        {
+            for (unsigned length : lengths)
+            {
+                const auto window = std::string_view(data).substr(start, length);
+                const float actual = cache.estimate(window, start, length);
+                const float expected = reference_entropy(window);
+                check(std::abs(actual - expected) < 1e-3f,
+                      "EntropyCache.estimate() matches Shannon entropy for length " +
+                          std::to_string(length) + " at start " + std::to_string(start));
+            }
+        }
+    }
+
     void test_entropy_single_char()
     {
         EntropyCache cache;
@@ -478,6 +533,21 @@ namespace
               "Matcher still finds the earlier stored string");
         check(matcher.get_close_matches("world"),
               "Matcher finds a stored string after append");
+    }
+
+    void test_concurrent_counts()
+    {
+        const std::string data = "abcdefgabcdefgabcdefgabcdefgabcdefgabc";
+        const auto path = make_temp_file(data);
+
+        InspectableConcurrent subs(4, 6, 1, 0, 100);
+        subs.process_c(path.string(), false, false, 1, 3);
+
+        const auto expected = reference_counts(data, 4, 6, 1, false);
+        check(same_reduced(subs.reduced(), expected),
+              "process_c() counts every start exactly once across chunks");
+
+        std::filesystem::remove(path);
     }
 
     void test_tune_on_size()
@@ -582,6 +652,100 @@ namespace
         std::filesystem::remove(path);
     }
 
+    void test_process_entropy_modes()
+    {
+        const std::string data = "abcdef";
+
+        InspectableSubstrings fast(3, 6, 1, false);
+        fast.process(data, false, true);
+        check(fast.all_keys().find("abcdef") == fast.all_keys().end(),
+              "fast entropy mode stops at the first failing length");
+
+        InspectableSubstrings exact(3, 6, 1, true);
+        exact.process(data, false, true);
+        const auto it = exact.all_keys().find("abcdef");
+        check(it != exact.all_keys().end() && it->second == 1,
+              "exact entropy mode checks longer windows after a failure");
+    }
+
+    void test_entropy_cache_exact_lengths()
+    {
+        const std::string data = "aaaaabbbbbcccccdddddeeeee";
+        EntropyCache cache(true);
+        const unsigned lengths[] = {3, 5, 6};
+
+        for (std::size_t start = 0; start + 6 <= data.size(); ++start)
+        {
+            for (unsigned length : lengths)
+            {
+                const auto window = std::string_view(data).substr(start, length);
+                const float actual = cache.estimate(window, start, length);
+                const float expected = reference_entropy(window);
+                check(std::abs(actual - expected) < 1e-3f,
+                      "exact EntropyCache matches Shannon entropy for length " +
+                          std::to_string(length) + " at start " + std::to_string(start));
+            }
+        }
+    }
+
+    void test_concurrent_drop_modes()
+    {
+        const std::string data = "ab........ab........";
+        const auto path = make_temp_file(data);
+
+        InspectableConcurrent fast(2, 2, 1, 1, 100, false);
+        fast.process_c(path.string(), false, false, 1, 2);
+        check(fast.reduced().find("ab") == fast.reduced().end(),
+              "fast mode filters a key that is rare in every chunk");
+
+        InspectableConcurrent exact(2, 2, 1, 0, 100, true);
+        exact.process_c(path.string(), false, false, 1, 2);
+        const auto it = exact.reduced().find("ab");
+        check(it != exact.reduced().end() && it->second == 2,
+              "exact mode keeps a key that is rare per chunk but common globally");
+
+        std::filesystem::remove(path);
+    }
+
+    void test_matcher_suppression_modes()
+    {
+        const std::vector<std::string_view> candidates = {
+            "abcxeg", // processed first; close to the next candidate
+            "abcdeg", // rejected by fast mode, but not stored by exact mode
+            "abcdef"  // close to the rejected middle candidate, not to the first
+        };
+
+        auto accepted = [&](bool exact)
+        {
+            Matcher matcher(0.8);
+            int count = 0;
+            for (const auto candidate : candidates)
+            {
+                const bool match = matcher.get_close_matches(candidate);
+                if (exact)
+                {
+                    if (!match)
+                    {
+                        matcher.append(candidate);
+                        ++count;
+                    }
+                }
+                else
+                {
+                    matcher.append(candidate);
+                    if (!match)
+                        ++count;
+                }
+            }
+            return count;
+        };
+
+        check(accepted(false) == 1,
+              "fast matcher keeps rejected candidates in the suppression set");
+        check(accepted(true) == 2,
+              "exact matcher only stores accepted candidates");
+    }
+
     void run_tests()
     {
         test_process_all_starts();
@@ -602,10 +766,16 @@ namespace
         test_reserve();
 
         test_entropy_cache();
+        test_entropy_cache_lengths();
+        test_entropy_cache_exact_lengths();
         test_entropy_single_char();
         test_fast_log2();
         test_matcher();
+        test_matcher_suppression_modes();
+        test_process_entropy_modes();
 
+        test_concurrent_counts();
+        test_concurrent_drop_modes();
         test_tune_on_size();
         test_slice_single_chunk();
         test_slice_two_chunks();
