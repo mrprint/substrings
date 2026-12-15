@@ -126,7 +126,8 @@ Modes:
 - `io_policies` — `process_c()` with all three I/O policies on the same file, for a direct comparison.
 - `reserve` — `process()` without reserve vs with `keys.reserve(expected_key_count)`.
 - `pool` — sweeps `top_w` candidate-pool sizes around `calc_reserve(top)` and measures the `Matcher` cost for each pool.
-- `threads` — concurrent processing with `--thread-factor`; `1.0`, `1.5`, `2.0`, `4.0` scale `hardware_concurrency()`.
+- `threads` — concurrent processing with `--thread-factor`; `1.0`, `1.5`, `2.0`, `4.0` scale x1, the logical-processor count of the performance cores (`perf_logical_cores()`). The row also prints `base` (x1) and `default_workers`.
+- `thread_matrix` — sweeps the CPU worker count and the number of independent input streams separately, as multiples of x1 (`--workers-mult`, `--io-streams-mult`) or as absolute counts (`--workers-list`, `--io-streams-list`). Requires `SUBSTRINGS_BENCH_THREADSPLIT=ON`, which is the default.
 - `lengths` — fixed `minl/maxl/skip` combinations.
 - `entropy_variants` — fixed sequential windows, random windows, explicit reset every 1000 windows, and changing window length.
 - `ascii_filter` — raw, ASCII-only, filter-only, and ASCII+filter variants, plus check-only and entropy-only costs.
@@ -151,11 +152,76 @@ Use `--nofilter` for raw enumeration, `--ascii` for the ASCII filter, `--quiet` 
 
 `process_c()` has three I/O strategies, selected with `--io-policy`:
 
-- `parallel` — best for SSD/NVMe. Every worker owns a contiguous range of chunks and opens its own stream, so there is no shared I/O mutex.
+- `parallel` — best for SSD/NVMe. Chunks are read by up to `IO_STREAM_CAP` independent readers, each owning a contiguous range; workers process those chunks without a shared I/O mutex. With at most `IO_STREAM_CAP` workers, each worker reads its own chunks.
 - `sequential` — best for HDD. One reader thread reads chunks in file order into a bounded prefetch queue; workers consume the queue and process chunks concurrently.
 - `auto` — detects whether the file is on a rotational device (Windows `DeviceIoControl`, Linux sysfs) and picks `sequential` for HDD and `parallel` otherwise. If detection is unavailable, it falls back to a chunk-size heuristic.
 
 Other options are `--slice BYTES`, `--threads N`, and `--cache warm|cold|none`. `warm` reads the file once before measuring; `cold` attempts cache eviction, which is only reliable on POSIX (`posix_fadvise`). On Windows it prints a warning, so a true cold measurement needs a fresh file or a run immediately after reboot. Throughput is reported as `median_mb_s`.
+
+### Worker and stream split (`thread_matrix`)
+
+By default the stream count is derived from the device, not from the worker
+count: `parallel` opens `min(workers, IO_STREAM_CAP)` readers on non-rotational
+media and one reader on rotational media (also when the type is unknown),
+`sequential` always uses one reader. The `thread_matrix` mode measures the two
+counts independently through `SubstringsConcurrent::process_c()` with a
+`ThreadPlan{workers, io_streams}`. `io_streams = 0` keeps the policy default,
+and a non-zero value overrides it.
+
+The chunk layout is fixed by the machine, not by the requested worker count:
+the pool is `perf_logical_cores() * DFLT_CHUNKS_PER_CORE`, raised further by the
+RAM-derived scale. The per-chunk frequency filter and `truncate()` therefore see
+the same slices for x1, x2 or x3, so the reported key set does not depend on
+`--threads`; only scheduling does.
+
+Counts are requested as multiples of **x1**, the number of logical processors of
+the performance cores (`perf_logical_cores()` in `system.cpp`): 16 on an 8-core
+SMT CPU without an efficiency tier, and only the Hyper-Threading count of the P
+cores on a hybrid CPU, where `hardware_concurrency()` would also count the E
+cores. The library default is `perf_logical_cores() * DFLT_THREADS_MULT`, so
+the sweep of `0.5,1,1.5,2` is exactly the question "should the default stay x2
+or become x1". `--workers-list` / `--io-streams-list` request absolute counts
+instead.
+
+```powershell
+substrings_benchmarks.exe --mode thread_matrix --file <data> `
+    --workers-mult 0.25,0.5,1,1.5,2,3 --io-streams-mult 0.25,0.5,1,2 `
+    --io-policy parallel --repeat 3 --cache warm --quiet
+```
+
+Every row reports the requested `workers` and `streams` with their multiples
+`wmult` and `smult`, the effective `workers_eff` and `streams_eff` after
+`tune_on_size()` scaling, `chunks`, `policy`, the detected `device`, the timing
+statistics, `median_mb_s`, and the reduced key count. The CPU context is printed
+in every row as well: `base` (x1), `hw_logical`, `hw_cores`, `hybrid` and
+`default_workers` (the count the utility would pick today). The `ThreadPlan`
+overload and this mode exist only when the target is built with
+`SUBSTRINGS_BENCH_THREADSPLIT=ON` (default); the release executable keeps the
+single-count API.
+
+Note that `tune_on_size()` derives the chunk count from the worker count
+(`psize = pool_size * scale`), so a smaller worker count also means larger
+chunks. The sweep therefore measures the layout the utility would actually use
+for that worker count, not a fixed-chunk-size comparison.
+
+#### Thread-count default (x1)
+
+`process_c(path, ..., procs_count = 0)` picks `perf_logical_cores() * DFLT_THREADS_MULT`
+workers, and `default_procs_count()` exposes that number. `perf_logical_cores()`
+is x1: the logical processors of the performance cores, probed once per process
+in `system.cpp`.
+
+| platform | how x1 is found |
+|---|---|
+| Windows (x86) | `GetLogicalProcessorInformationEx(RelationProcessorCore)` for the core/logical layout across all processor groups; on Intel hybrids (CPUID leaf `0x1F`, present only on them) each logical processor is pinned briefly and its core type read from EBX bits 31:24, so E cores are excluded. The count is system-wide: a process affinity mask only changes the default thread affinity, so it does not reduce x1 |
+| Windows (ARM64) | not supported: the hybrid tier is not detected there, so every logical processor counts as a performance processor |
+| Linux | `sched_getaffinity()` gives the CPU set the process may use (taskset/cgroup cpuset included) and is the logical count; `/sys/devices/system/cpu/cpuN/topology/core_type` when the kernel exposes it, otherwise the highest `cpuinfo_max_freq` per CPU separates the tiers (with a 15 % threshold) |
+| other | x1 = `hardware_concurrency()` |
+
+The unit test `test_default_procs_count` prints the probed topology, which is what
+the `base=`/`hw_logical=`/`hw_cores=`/`hybrid=` columns of a `thread_matrix` run
+repeat. `SUBSTRINGS_THREADS_MULT=N` recompiles the default with a different
+multiple once the sweep has picked one.
 
 Large deterministic I/O files are optional:
 
@@ -165,11 +231,12 @@ python tests/generate_benchmark_data.py --io-sizes 67108864 536870912
 
 ### Compiler-flag variants
 
-The benchmark target has three CMake options:
+The benchmark target has four CMake options:
 
 - `SUBSTRINGS_BENCH_OPTIMIZATION=full|o2` — `full` is `/O2;/Ob2;/Oi`, `o2` is `/O2` only;
 - `SUBSTRINGS_BENCH_AVX2=ON|OFF` — adds or omits `/arch:AVX2`;
-- `SUBSTRINGS_BENCH_IPO=ON|OFF` — enables or disables interprocedural optimization.
+- `SUBSTRINGS_BENCH_IPO=ON|OFF` — enables or disables interprocedural optimization;
+- `SUBSTRINGS_BENCH_THREADSPLIT=ON|OFF` — defines `SUBSTRINGS_THREAD_SPLIT`, which enables the `ThreadPlan` overload of `process_c()`, the `thread_matrix` mode, and the matching unit test.
 
 Build separate directories with different combinations. The helper script does this:
 

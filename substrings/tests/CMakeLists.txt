@@ -9,6 +9,11 @@ option(SUBSTRINGS_BENCH_AVX2 "Use /arch:AVX2 for the benchmark target" ON)
 option(SUBSTRINGS_BENCH_IPO "Enable interprocedural optimization for the benchmark target" ON)
 set(SUBSTRINGS_BENCH_OPTIMIZATION "full" CACHE STRING
     "Benchmark release optimization: full (/O2;/Ob2;/Oi) or o2 (/O2)")
+# Enables the split CPU-worker / I/O-stream entry point used by
+# --mode thread_matrix. Bench only: the release executable keeps the
+# single-count process_c() API.
+option(SUBSTRINGS_BENCH_THREADSPLIT
+    "Enable ThreadPlan / --mode thread_matrix in the benchmark target" ON)
 
 add_executable(substrings_tests
     test_substrings.cpp
@@ -31,6 +36,10 @@ target_compile_definitions(substrings_tests PRIVATE
     "TEST_DATA_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data\""
     _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
 )
+
+if(SUBSTRINGS_BENCH_THREADSPLIT)
+    target_compile_definitions(substrings_tests PRIVATE SUBSTRINGS_THREAD_SPLIT)
+endif()
 
 if(MSVC)
     target_compile_options(substrings_tests PRIVATE
@@ -74,6 +83,10 @@ target_include_directories(substrings_benchmarks PRIVATE
 target_compile_definitions(substrings_benchmarks PRIVATE
     _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
 )
+
+if(SUBSTRINGS_BENCH_THREADSPLIT)
+    target_compile_definitions(substrings_benchmarks PRIVATE SUBSTRINGS_THREAD_SPLIT)
+endif()
 
 if(MSVC)
     if(SUBSTRINGS_BENCH_OPTIMIZATION STREQUAL "o2")

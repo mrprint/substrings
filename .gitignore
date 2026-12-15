@@ -355,3 +355,6 @@ MigrationBackup/
 
 # Generated test data; regenerate with substrings/tests/generate_data.py
 substrings/tests/data/
+
+# Local benchmark package (generated binaries, data and results)
+bench-ready/

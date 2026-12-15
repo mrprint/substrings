@@ -55,6 +55,27 @@ namespace substrings
     constexpr auto DFLT_SCALE = 8u;
     constexpr auto IO_PARALLEL_THRESHOLD = 1u << 20;
 
+    // Upper bound on the independent input streams the default layout opens on
+    // non-rotational media. More readers showed no gain on NVMe; rotational
+    // media always gets a single reader.
+    constexpr auto IO_STREAM_CAP = 8u;
+
+    // Chunk count per performance-core logical processor. The chunk layout is
+    // fixed by the machine and the RAM budget, never by the requested worker
+    // count: otherwise the per-chunk frequency filter in accumulate() would
+    // make the reported key set depend on how many threads ran.
+    constexpr auto DFLT_CHUNKS_PER_CORE = 2u;
+
+    // The worker count process_c() uses when the caller passes 0, as a multiple
+    // of the performance-core logical processor count (x1). The thread_matrix
+    // benchmark in tests/ measures x1 against x2, and a tuned value can be
+    // compiled in with -DSUBSTRINGS_THREADS_MULT=<n> instead of editing this.
+#ifdef SUBSTRINGS_THREADS_MULT
+    constexpr auto DFLT_THREADS_MULT = SUBSTRINGS_THREADS_MULT;
+#else
+    constexpr auto DFLT_THREADS_MULT = 2u;
+#endif
+
     // Parallel is best for SSD/NVMe: each worker reads its own contiguous range.
     // Sequential is best for HDD: one reader reads chunks in file order and workers
     // consume a bounded prefetch queue. Auto uses the chunk size as the heuristic.
@@ -63,6 +84,25 @@ namespace substrings
         Parallel,
         Sequential
     };
+
+    // Experimental: request the CPU worker count and the number of independent
+    // input streams separately. Visible only in builds that define
+    // SUBSTRINGS_THREAD_SPLIT (the benchmark target does by default), so the
+    // release executable keeps the original single-count API.
+#if defined(SUBSTRINGS_THREAD_SPLIT)
+    struct ThreadPlan {
+        // 0 means the library default: perf_logical_cores() * DFLT_THREADS_MULT.
+        unsigned workers = 0;
+        // 0 means the policy default: one stream per worker up to IO_STREAM_CAP
+        // on non-rotational media, a single reader on rotational media.
+        unsigned io_streams = 0;
+    };
+#endif
+
+    // The worker count process_c() falls back to when the caller passes 0:
+    // performance-core logical processors (x1) scaled by DFLT_THREADS_MULT.
+    // Exposed so that benchmarks and tests report it instead of recomputing it.
+    unsigned default_procs_count();
 
     using Data = std::string;
     using DataView = std::string_view;
@@ -130,8 +170,15 @@ namespace substrings
         SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount, bool exact = false);
         virtual ~SubstringsConcurrent();
         void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0, IoPolicy io_policy = IoPolicy::Auto);
+#if defined(SUBSTRINGS_THREAD_SPLIT)
+        // Bench-only entry point: CPU worker count and input stream count are
+        // requested independently. io_streams = 0 keeps the policy default.
+        void process_c(const std::string& path, bool ascii, bool filter, std::size_t scale, const ThreadPlan& plan, IoPolicy io_policy = IoPolicy::Auto);
+#endif
         generator_ns::generator<ResultEl> top_c();
     protected:
+        void process_c_impl(const std::string& path, bool ascii, bool filter, std::size_t scale,
+                            unsigned procs_count, unsigned io_streams, IoPolicy io_policy);
         size_t calc_reserve() const
         {
             return Substrings::calc_reserve(amount);

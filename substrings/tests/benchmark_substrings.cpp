@@ -49,6 +49,7 @@
 #include "EntropyCache.hpp"
 #include "Matcher.hpp"
 #include "FastLog2.hpp"
+#include "system.hpp"
 
 namespace
 {
@@ -76,6 +77,14 @@ namespace
         std::string cache = "warm";
         double thread_factor = 2.0;
         IoPolicy io_policy = IoPolicy::Auto;
+        // Comma separated lists for the --mode thread_matrix sweep.
+        std::string workers_list;
+        std::string streams_list;
+        // Multiplier lists relative to perf_logical_cores(), which is x1. They
+        // replace the absolute lists above when given, so the same sweep means
+        // the same thing on a 16-thread and on a 32-thread CPU.
+        std::string workers_mult;
+        std::string streams_mult;
     };
 
     struct Stats
@@ -209,15 +218,47 @@ namespace
             return this->rkeys.size();
         }
 
+        // The chunk pool is fixed by the machine, exactly as process_c() builds
+        // it: perf_logical_cores() * DFLT_CHUNKS_PER_CORE. It must not follow
+        // the requested worker count, otherwise the reported chunks and the
+        // effective worker/stream counts diverge from the real run.
+        static unsigned chunk_pool()
+        {
+            return std::max(1u, perf_logical_cores() * DFLT_CHUNKS_PER_CORE);
+        }
+
         unsigned effective_pool(
             const std::string& path,
             unsigned procs_count,
             std::size_t scale)
         {
-            return tune_on_size(
+            const auto est = tune_on_size(
                 path,
-                procs_count,
-                static_cast<unsigned>(scale)).pool_size;
+                chunk_pool(),
+                static_cast<unsigned>(scale));
+            return std::min(procs_count, static_cast<unsigned>(est.psize));
+        }
+
+        struct Plan
+        {
+            unsigned pool;
+            std::size_t chunks;
+        };
+
+        // Resolves the worker pool and the chunk count that process_c() will use
+        // for a given worker count. The stream count does not affect the plan.
+        Plan effective_plan(
+            const std::string& path,
+            unsigned procs_count,
+            std::size_t scale)
+        {
+            const auto est = tune_on_size(
+                path,
+                chunk_pool(),
+                static_cast<unsigned>(scale));
+            const unsigned pool =
+                std::min(procs_count, static_cast<unsigned>(est.psize));
+            return { pool, est.psize };
         }
     };
 
@@ -547,10 +588,12 @@ namespace
 
     void bench_threads(const std::string& file, const Options& options)
     {
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        // The factor is relative to x1 = performance-core logical processors,
+        // not to hardware_concurrency(), so x2 means the same thing everywhere.
+        const unsigned base = perf_logical_cores();
         const unsigned requested = std::max(
             1u,
-            static_cast<unsigned>(hw * options.thread_factor));
+            static_cast<unsigned>(base * options.thread_factor));
 
         const std::size_t file_size =
             static_cast<std::size_t>(std::filesystem::file_size(file));
@@ -600,6 +643,8 @@ namespace
         label << "concurrent_threads_"
               << std::fixed << std::setprecision(1) << options.thread_factor
               << "x requested=" << requested
+              << " base=" << base
+              << " default_workers=" << default_procs_count()
               << " reduced=" << reduced;
         print_row(label.str(), file_size, stats, effective);
     }
@@ -855,6 +900,226 @@ namespace
             print_row(label.str(), file_size, process_stats, reduced);
             print_row("top_c_drop_" + std::to_string(drop), reduced, top_stats, result_count);
         }
+    }
+
+    std::vector<unsigned> parse_count_list(const std::string& text)
+    {
+        std::vector<unsigned> values;
+        std::istringstream stream(text);
+        std::string item;
+        while (std::getline(stream, item, ','))
+        {
+            const auto first = item.find_first_not_of(" \t");
+            if (first == std::string::npos)
+                continue;
+            const auto last = item.find_last_not_of(" \t");
+            item = item.substr(first, last - first + 1);
+            values.push_back(static_cast<unsigned>(std::stoul(item)));
+        }
+
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+        return values;
+    }
+
+    // "0.5,1,2" -> {0.5, 1.0, 2.0}, sorted and deduplicated.
+    std::vector<double> parse_factor_list(const std::string& text)
+    {
+        std::vector<double> values;
+        std::istringstream stream(text);
+        std::string item;
+        while (std::getline(stream, item, ','))
+        {
+            const auto first = item.find_first_not_of(" \t");
+            if (first == std::string::npos)
+                continue;
+            const auto last = item.find_last_not_of(" \t");
+            item = item.substr(first, last - first + 1);
+            values.push_back(std::stod(item));
+        }
+
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+        return values;
+    }
+
+    // Worker/stream counts requested by the given multipliers of x1. Rounding
+    // can collapse two multipliers onto the same count, so the counts are
+    // deduplicated and each one is measured once.
+    std::vector<unsigned> counts_from_factors(
+        const std::vector<double>& factors,
+        unsigned base)
+    {
+        std::vector<unsigned> counts;
+        for (double factor : factors)
+        {
+            const auto count = static_cast<unsigned>(
+                std::llround(factor * static_cast<double>(base)));
+            counts.push_back(count != 0 ? count : 1u);
+        }
+
+        std::sort(counts.begin(), counts.end());
+        counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+        return counts;
+    }
+
+    // A count written as a multiple of x1, for the wmult/smult fields.
+    std::string format_factor(double factor)
+    {
+        std::ostringstream out;
+        out << std::setprecision(3) << factor;
+        return out.str();
+    }
+
+    // Defined below, next to the I/O benchmark helpers.
+    void warm_file_cache(const std::string& path);
+    void evict_file_cache(const std::string& path);
+
+    // Sweeps the CPU worker count against the number of independent input
+    // streams. Needs a benchmark build with SUBSTRINGS_THREAD_SPLIT.
+    void bench_thread_matrix(const std::string& file, const Options& options)
+    {
+#if !defined(SUBSTRINGS_THREAD_SPLIT)
+        (void)file;
+        (void)options;
+        throw std::runtime_error(
+            "mode 'thread_matrix' needs a benchmark build with SUBSTRINGS_THREAD_SPLIT");
+#else
+        const std::size_t file_size =
+            static_cast<std::size_t>(std::filesystem::file_size(file));
+
+        // x1 is the number of logical processors of the performance cores, the
+        // same reference the library default is measured against. Every count in
+        // the sweep is also printed as a multiple of x1, which is the question
+        // the sweep answers: does the default want x1 or x2 workers?
+        const CpuTopology& topology = cpu_topology();
+        const unsigned base = perf_logical_cores();
+        const unsigned current_default = default_procs_count();
+
+        std::vector<unsigned> workers;
+        if (!options.workers_mult.empty()) {
+            workers = counts_from_factors(parse_factor_list(options.workers_mult), base);
+        } else if (!options.workers_list.empty()) {
+            workers = parse_count_list(options.workers_list);
+        } else {
+            // x1 and x2 bracket the candidate defaults; the neighbours show
+            // where the curve turns over.
+            workers = counts_from_factors({ 0.25, 0.5, 1.0, 1.5, 2.0, 3.0 }, base);
+        }
+
+        std::vector<unsigned> streams;
+        if (!options.streams_mult.empty()) {
+            streams = counts_from_factors(parse_factor_list(options.streams_mult), base);
+        } else if (!options.streams_list.empty()) {
+            streams = parse_count_list(options.streams_list);
+        } else {
+            // Independent input streams are an I/O question, so this axis stays
+            // around and below x1 instead of following the worker count.
+            streams = counts_from_factors({ 0.25, 0.5, 1.0, 2.0 }, base);
+        }
+
+        const char* policy_name =
+            options.io_policy == IoPolicy::Parallel ? "parallel" :
+            options.io_policy == IoPolicy::Sequential ? "sequential" : "auto";
+
+        const DeviceType device = detect_device_type(file);
+        const char* device_name =
+            device == DeviceType::NonRotational ? "ssd" :
+            device == DeviceType::Rotational ? "hdd" : "unknown";
+
+        if (options.cache == "warm")
+            warm_file_cache(file);
+        else if (options.cache == "cold")
+            evict_file_cache(file);
+
+        std::ostringstream sink;
+        std::streambuf* old_cerr = std::cerr.rdbuf();
+        if (options.quiet)
+            std::cerr.rdbuf(sink.rdbuf());
+
+        for (unsigned w : workers)
+        {
+            // The plan (pool scaling, chunk count) does not depend on the stream
+            // count, so it is probed once per worker count.
+            BenchConcurrent probe(
+                options.minl,
+                options.maxl,
+                options.skip,
+                options.drop,
+                options.top);
+            const auto plan = probe.effective_plan(file, w, options.scale);
+            const unsigned workers_eff =
+                std::min(plan.pool, static_cast<unsigned>(plan.chunks));
+
+            for (unsigned s : streams)
+            {
+                std::vector<double> times;
+                times.reserve(static_cast<std::size_t>(options.repeats));
+                std::size_t reduced = 0;
+
+                for (int i = 0; i < options.repeats; ++i)
+                {
+                    BenchConcurrent subs(
+                        options.minl,
+                        options.maxl,
+                        options.skip,
+                        options.drop,
+                        options.top);
+
+                    const auto start = std::chrono::high_resolution_clock::now();
+                    subs.process_c(
+                        file,
+                        options.ascii,
+                        options.filter,
+                        options.scale,
+                        ThreadPlan{w, s},
+                        options.io_policy);
+                    const auto end = std::chrono::high_resolution_clock::now();
+
+                    reduced = subs.reduced_size();
+                    times.push_back(elapsed_ms(start, end));
+                }
+
+                const Stats stats = summarize(times);
+                const unsigned streams_eff =
+                    std::min(s, static_cast<unsigned>(plan.chunks));
+                const double throughput =
+                    stats.median_ms > 0.0
+                        ? (static_cast<double>(file_size) / 1e6) / (stats.median_ms / 1000.0)
+                        : 0.0;
+
+                std::cout << std::fixed << std::setprecision(3)
+                          << "thread_matrix_w" << w << "_s" << s << '_' << policy_name
+                          << " n=" << file_size
+                          << " workers=" << w
+                          << " streams=" << s
+                          << " wmult=" << format_factor(
+                                 static_cast<double>(w) / static_cast<double>(base))
+                          << " smult=" << format_factor(
+                                 static_cast<double>(s) / static_cast<double>(base))
+                          << " workers_eff=" << workers_eff
+                          << " streams_eff=" << streams_eff
+                          << " chunks=" << plan.chunks
+                          << " policy=" << policy_name
+                          << " device=" << device_name
+                          << " base=" << base
+                          << " hw_logical=" << topology.logical_processors
+                          << " hw_cores=" << topology.physical_cores
+                          << " hybrid=" << (topology.hybrid ? 1 : 0)
+                          << " default_workers=" << current_default
+                          << " min_ms=" << stats.min_ms
+                          << " median_ms=" << stats.median_ms
+                          << " max_ms=" << stats.max_ms
+                          << " mean_ms=" << stats.mean_ms
+                          << " median_mb_s=" << std::setprecision(2) << throughput
+                          << " keys=" << reduced
+                          << '\n';
+            }
+        }
+
+        if (options.quiet)
+            std::cerr.rdbuf(old_cerr);
+#endif
     }
 
     void warm_file_cache(const std::string& path)
@@ -1161,10 +1426,12 @@ namespace
                     << "       [--io-variant <variant>] [--io-pattern striped|contiguous] "
                     << "[--slice BYTES] [--threads N] [--cache warm|cold|none] "
                     << "[--thread-factor F] [--io-policy auto|parallel|sequential]\n"
+                    << "       [--workers-list 1,2,4] [--io-streams-list 1,4,8] "
+                    << "(--mode thread_matrix only)\n"
                     << "Modes: log2, entropy, process, top, matcher, concurrent, "
                     << "concurrent_top, io_policies, reserve, pool, threads, lengths, "
                     << "entropy_variants, ascii_filter, truncate, process_file, "
-                    << "io, all\n"
+                    << "thread_matrix, io, all\n"
                     << "I/O variants: whole, sequential, shared_mutex, "
                     << "open_per_chunk_mutex, own_stream\n";
                 return false;
@@ -1257,6 +1524,30 @@ namespace
                     throw std::runtime_error("--thread-factor requires a value");
                 options.thread_factor = std::stod(argv[++i]);
             }
+            else if (arg == "--workers-list")
+            {
+                if (i + 1 >= argc)
+                    throw std::runtime_error("--workers-list requires a value");
+                options.workers_list = argv[++i];
+            }
+            else if (arg == "--workers-mult")
+            {
+                if (i + 1 >= argc)
+                    throw std::runtime_error("--workers-mult requires a value");
+                options.workers_mult = argv[++i];
+            }
+            else if (arg == "--io-streams-list")
+            {
+                if (i + 1 >= argc)
+                    throw std::runtime_error("--io-streams-list requires a value");
+                options.streams_list = argv[++i];
+            }
+            else if (arg == "--io-streams-mult")
+            {
+                if (i + 1 >= argc)
+                    throw std::runtime_error("--io-streams-mult requires a value");
+                options.streams_mult = argv[++i];
+            }
             else if (arg == "--io-policy")
             {
                 if (i + 1 >= argc)
@@ -1321,6 +1612,20 @@ namespace
         if (options.thread_factor <= 0.0)
             throw std::runtime_error("--thread-factor must be positive");
 
+        for (unsigned value : parse_count_list(options.workers_list))
+            if (value == 0)
+                throw std::runtime_error("--workers-list values must be positive");
+        for (unsigned value : parse_count_list(options.streams_list))
+            if (value == 0)
+                throw std::runtime_error("--io-streams-list values must be positive");
+
+        for (double value : parse_factor_list(options.workers_mult))
+            if (value <= 0.0)
+                throw std::runtime_error("--workers-mult values must be positive");
+        for (double value : parse_factor_list(options.streams_mult))
+            if (value <= 0.0)
+                throw std::runtime_error("--io-streams-mult values must be positive");
+
         if (options.threads == 0)
             options.threads = std::max(1u, std::thread::hardware_concurrency());
 
@@ -1331,6 +1636,7 @@ namespace
     {
         const bool is_log2 = options.mode == "log2";
         const bool is_io = options.mode == "io";
+        const bool is_matrix = options.mode == "thread_matrix";
         const bool is_all =
             options.mode == "all" ||
             options.mode == "entropy" ||
@@ -1349,7 +1655,7 @@ namespace
             options.mode == "truncate" ||
             options.mode == "process_file";
 
-        if (!is_log2 && !is_all && !is_io)
+        if (!is_log2 && !is_all && !is_io && !is_matrix)
             throw std::runtime_error("unknown mode: " + options.mode);
 
         if (is_io)
@@ -1357,6 +1663,14 @@ namespace
             if (options.file.empty())
                 throw std::runtime_error("--file is required for this mode");
             bench_io(options.file, options);
+            return;
+        }
+
+        if (is_matrix)
+        {
+            if (options.file.empty())
+                throw std::runtime_error("--file is required for this mode");
+            bench_thread_matrix(options.file, options);
             return;
         }
 

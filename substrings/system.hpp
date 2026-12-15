@@ -30,5 +30,35 @@ enum class DeviceType {
     NonRotational
 };
 
+// CPU layout as far as the operating system discloses it. The thread-count
+// default of SubstringsConcurrent::process_c() and the thread-scaling
+// benchmarks are both expressed in performance-core logical processors, so a
+// hybrid CPU is not measured against its efficiency cores.
+struct CpuTopology {
+    // Logical processors the utility can use: the active processors of the
+    // system on Windows, the CPUs allowed to the process (affinity or cpuset)
+    // on Linux. SMT siblings included.
+    unsigned logical_processors = 0;
+    // Physical cores behind those logical processors. When the system does not
+    // report the SMT layout every logical processor counts as a core.
+    unsigned physical_cores = 0;
+    // Logical processors of performance cores. Equals logical_processors on a
+    // CPU without an efficiency tier. Hybrid tiers are detected on Intel x86
+    // (CPUID leaf 0x1F) and on Linux sysfs; ARM64 is out of scope, so every
+    // available logical processor counts as a performance processor there.
+    unsigned perf_logical_processors = 0;
+    // True when the CPU mixes performance and efficiency cores and the tiers
+    // were actually detected. It stays false when detection is unsupported
+    // (for example ARM64).
+    bool hybrid = false;
+};
+
+// Probed once per process and cached.
+const CpuTopology& cpu_topology();
+
+// The x1 reference for thread scaling: logical processors of performance cores.
+// Never returns zero and never exceeds cpu_topology().logical_processors.
+unsigned perf_logical_cores();
+
 std::size_t get_ram_size();
 DeviceType detect_device_type(const std::string& path);

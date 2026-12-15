@@ -37,6 +37,7 @@
 #include "EntropyCache.hpp"
 #include "Matcher.hpp"
 #include "FastLog2.hpp"
+#include "system.hpp"
 
 namespace
 {
@@ -587,6 +588,71 @@ namespace
         std::filesystem::remove(short_path);
     }
 
+#if defined(SUBSTRINGS_THREAD_SPLIT)
+    // Exercises the bench-only entry point that requests the CPU worker count
+    // and the number of input streams separately.
+    void test_concurrent_thread_split()
+    {
+        const std::string data = "abcdefgabcdefgabcdefgabcdefgabcdefgabc";
+        const auto path = make_temp_file(data);
+        const auto expected = reference_counts(data, 4, 6, 1, false);
+
+        const std::array<std::pair<ThreadPlan, const char*>, 5> plans = {
+            std::pair{ThreadPlan{3, 1}, "3 workers, 1 stream"},
+            std::pair{ThreadPlan{3, 2}, "3 workers, 2 streams"},
+            std::pair{ThreadPlan{3, 3}, "3 workers, 3 streams"},
+            std::pair{ThreadPlan{3, 8}, "3 workers, more streams than chunks"},
+            std::pair{ThreadPlan{1, 3}, "1 worker, 3 streams"}
+        };
+
+        const std::array<std::pair<IoPolicy, const char*>, 2> policies = {
+            std::pair{IoPolicy::Parallel, "parallel"},
+            std::pair{IoPolicy::Sequential, "sequential"}
+        };
+
+        for (const auto& [plan, plan_name] : plans)
+        {
+            for (const auto& [policy, policy_name] : policies)
+            {
+                InspectableConcurrent subs(4, 6, 1, 0, 100);
+                subs.process_c(path.string(), false, false, 1, plan, policy);
+                check(same_reduced(subs.reduced(), expected),
+                      std::string("process_c() matches reference for ") + plan_name +
+                      ", " + policy_name + " policy");
+            }
+        }
+
+        std::filesystem::remove(path);
+    }
+#endif
+
+    // The worker count that process_c() uses when the caller passes 0 has to be
+    // anchored on the performance cores of the CPU, not on the logical
+    // processor count, which also counts efficiency cores on hybrid CPUs.
+    void test_default_procs_count()
+    {
+        const CpuTopology& topology = cpu_topology();
+        const unsigned base = perf_logical_cores();
+
+        check(base >= 1, "perf_logical_cores() reports a non-zero x1 reference");
+        check(topology.perf_logical_processors == base || base == 1,
+              "x1 is the performance-core logical processor count");
+        check(topology.logical_processors >= base,
+              "x1 does not exceed the logical processors of the CPU");
+        check(topology.physical_cores >= 1 && topology.physical_cores <= topology.logical_processors,
+              "the reported core count lies between one and the logical processor count");
+        check(default_procs_count() == base * DFLT_THREADS_MULT,
+              "the default worker count is x1 scaled by DFLT_THREADS_MULT");
+
+        // Reported once: the x1 reference is the reference the thread-scaling
+        // benchmark results are read against.
+        std::cout << "     cpu: logical=" << topology.logical_processors
+                  << " cores=" << topology.physical_cores
+                  << " perf_logical=" << topology.perf_logical_processors
+                  << " hybrid=" << (topology.hybrid ? "yes" : "no")
+                  << " default_procs=" << default_procs_count() << '\n';
+    }
+
     void test_tune_on_size()
     {
         const auto path_300 = make_temp_file(300);
@@ -727,7 +793,9 @@ namespace
 
     void test_concurrent_drop_modes()
     {
-        const std::string data = "ab........ab........";
+        // Large enough that the fixed chunk pool (perf cores * 2) splits the
+        // file into more than one chunk, so the per-chunk filter can act.
+        const std::string data = "ab" + std::string(148, '.') + "ab" + std::string(148, '.');
         const auto path = make_temp_file(data);
 
         InspectableConcurrent fast(2, 2, 1, 1, 100, false);
@@ -740,6 +808,12 @@ namespace
         const auto it = exact.reduced().find("ab");
         check(it != exact.reduced().end() && it->second == 2,
               "exact mode keeps a key that is rare per chunk but common globally");
+
+        std::map<std::string, std::size_t> expected_map(fast.reduced().begin(), fast.reduced().end());
+        InspectableConcurrent fast8(2, 2, 1, 1, 100, false);
+        fast8.process_c(path.string(), false, false, 1, 8, IoPolicy::Parallel);
+        check(same_reduced(fast8.reduced(), expected_map),
+              "fast-mode key set does not depend on the worker count");
 
         std::filesystem::remove(path);
     }
@@ -814,7 +888,11 @@ namespace
         test_concurrent_counts();
         test_concurrent_drop_modes();
         test_concurrent_io_policies();
+#if defined(SUBSTRINGS_THREAD_SPLIT)
+        test_concurrent_thread_split();
+#endif
         test_tune_on_size();
+        test_default_procs_count();
         test_slice_single_chunk();
         test_slice_two_chunks();
         test_slice_three_chunks();

@@ -3,6 +3,17 @@ set(PROJECT_NAME substrings)
 set(CMAKE_CXX_STANDARD 23)
 
 ################################################################################
+# Worker-count default of process_c(), written as a multiple of x1: the logical
+# processors of the performance cores. Leave it empty to keep DFLT_THREADS_MULT
+# from Substrings.hpp; set it once the thread_matrix sweep has picked x1 or x2.
+################################################################################
+set(SUBSTRINGS_THREADS_MULT "" CACHE STRING
+    "Worker-count default as a multiple of x1; empty keeps the header value")
+if(SUBSTRINGS_THREADS_MULT)
+    add_compile_definitions(SUBSTRINGS_THREADS_MULT=${SUBSTRINGS_THREADS_MULT}u)
+endif()
+
+################################################################################
 # Source groups
 ################################################################################
 set(Header_files

@@ -143,14 +143,49 @@ generator_ns::generator<ResultEl> SubstringsConcurrent::top_c()
         co_yield i;
 }
 
+namespace
+{
+    // process_c() treats 0 as "use the library default".
+    unsigned resolved_procs_count(unsigned procs_count)
+    {
+        return procs_count != 0 ? procs_count : default_procs_count();
+    }
+}
+
+unsigned substrings::default_procs_count()
+{
+    return max(perf_logical_cores() * DFLT_THREADS_MULT, 1u);
+}
+
 void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale,
                                      unsigned procs_count, IoPolicy io_policy)
 {
+    process_c_impl(path, ascii, filter, scale, procs_count, 0, io_policy);
+}
+
+#if defined(SUBSTRINGS_THREAD_SPLIT)
+// Bench-only entry point: the CPU worker count and the number of independent
+// input streams are requested separately. io_streams = 0 keeps the default
+// layout of the selected policy.
+void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale,
+                                     const ThreadPlan& plan, IoPolicy io_policy)
+{
+    process_c_impl(path, ascii, filter, scale, plan.workers, plan.io_streams, io_policy);
+}
+#endif
+
+void SubstringsConcurrent::process_c_impl(const string& path, bool ascii, bool filter, size_t scale,
+                                          unsigned procs_count, unsigned io_streams, IoPolicy io_policy)
+{
     TimeIt time_it("Calculation time is");
 
-    if (procs_count == 0)
-        procs_count = max(thread::hardware_concurrency() * 2, 1u);
-    const auto estms = tune_on_size(path, procs_count, static_cast<unsigned>(scale));
+    procs_count = resolved_procs_count(procs_count);
+
+    // Chunking is fixed by the machine and the RAM budget, not by the requested
+    // worker count. tune_on_size() derives the chunk size from the pool below,
+    // so the per-chunk frequency filter sees the same slices for x1, x2 or x3.
+    const unsigned chunk_pool = max(1u, perf_logical_cores() * DFLT_CHUNKS_PER_CORE);
+    const auto estms = tune_on_size(path, chunk_pool, static_cast<unsigned>(scale));
 
     ProgressIndicator indicator(estms.psize);
     mutex accmtx;
@@ -222,25 +257,38 @@ void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter
         indicator.display();
     };
 
+    const size_t worker_count =
+        max<size_t>(1, min<size_t>(static_cast<size_t>(procs_count), chunks.size()));
+
     IoPolicy policy = io_policy;
+    DeviceType device = DeviceType::Unknown;
+    if (io_streams == 0 || io_policy == IoPolicy::Auto)
+        device = detect_device_type(path);
+
     if (policy == IoPolicy::Auto)
     {
-        const DeviceType device = detect_device_type(path);
         if (device == DeviceType::Rotational)
             policy = IoPolicy::Sequential;
         else if (device == DeviceType::NonRotational)
             policy = IoPolicy::Parallel;
         else if (estms.dv >= IO_PARALLEL_THRESHOLD ||
-                 estms.psize <= estms.pool_size)
+                 estms.psize <= worker_count)
             policy = IoPolicy::Parallel;
         else
             policy = IoPolicy::Sequential;
     }
 
-    const size_t worker_count =
-        max<size_t>(1, min<size_t>(static_cast<size_t>(estms.pool_size), chunks.size()));
+    // Number of independent input streams. io_streams = 0 uses the device-based
+    // layout: rotational media gets one reader, non-rotational media at most
+    // IO_STREAM_CAP readers, and the sequential policy always reads in order.
+    size_t stream_count = io_streams
+        ? io_streams
+        : (policy == IoPolicy::Parallel
+            ? min<size_t>(worker_count, device == DeviceType::Rotational ? size_t{1} : IO_STREAM_CAP)
+            : size_t{1});
+    stream_count = max<size_t>(1, min(stream_count, chunks.size()));
 
-    if (policy == IoPolicy::Parallel)
+    if (policy == IoPolicy::Parallel && stream_count == worker_count)
     {
         // SSD/NVMe: every worker has its own stream and owns a contiguous range
         // of chunks, so reads are independent and no I/O mutex is needed.
@@ -264,18 +312,24 @@ void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter
     }
     else
     {
-        // HDD: one reader reads chunks in file order, workers consume a bounded
-        // prefetch queue. I/O therefore stays sequential, but overlaps with CPU work.
-        const size_t queue_limit = min<size_t>(4, max<size_t>(2, worker_count));
+        // One or more readers own their streams and feed a bounded prefetch
+        // queue; workers consume it. With a single reader this is the HDD
+        // (sequential) layout: reads stay in file order but overlap with CPU
+        // work. With several readers the stream count is decoupled from the
+        // worker count, which is what the split-thread benchmark measures.
+        const size_t queue_limit = stream_count == 1
+            ? min<size_t>(4, max<size_t>(2, worker_count))
+            : min<size_t>(8, max<size_t>(2, 2 * stream_count));
 
         mutex queue_mtx;
         condition_variable queue_cv, space_cv;
         deque<PendingChunk> queue;
         bool done = false;
         bool aborted = false;
+        size_t active_readers = stream_count;
         exception_ptr reader_error;
 
-        thread reader([&]()
+        auto reader_body = [&](size_t begin, size_t end)
         {
             try
             {
@@ -283,7 +337,7 @@ void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter
                 if (!file)
                     throw runtime_error("Cannot open file: " + path);
 
-                for (const auto& chunk : chunks)
+                for (size_t i = begin; i < end; ++i)
                 {
                     {
                         unique_lock lock(queue_mtx);
@@ -292,36 +346,43 @@ void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter
                             return queue.size() < queue_limit || aborted;
                         });
                         if (aborted)
-                            return;
+                            break;
                     }
 
-                    string tdata = read_chunk(file, chunk);
+                    string tdata = read_chunk(file, chunks[i]);
 
                     {
                         lock_guard lock(queue_mtx);
                         if (aborted)
-                            return;
-                        queue.push_back({chunk, std::move(tdata)});
+                            break;
+                        queue.push_back({chunks[i], std::move(tdata)});
                     }
                     queue_cv.notify_one();
                 }
-
-                {
-                    lock_guard lock(queue_mtx);
-                    done = true;
-                }
-                queue_cv.notify_all();
             }
             catch (...)
             {
-                {
-                    lock_guard lock(queue_mtx);
+                lock_guard lock(queue_mtx);
+                if (!reader_error)
                     reader_error = current_exception();
-                    done = true;
-                }
-                queue_cv.notify_all();
             }
-        });
+
+            {
+                lock_guard lock(queue_mtx);
+                if (--active_readers == 0)
+                    done = true;
+            }
+            queue_cv.notify_all();
+        };
+
+        vector<thread> readers;
+        readers.reserve(stream_count);
+        for (size_t r = 0; r < stream_count; ++r)
+        {
+            const size_t begin = chunks.size() * r / stream_count;
+            const size_t end = chunks.size() * (r + 1) / stream_count;
+            readers.emplace_back(reader_body, begin, end);
+        }
 
         tf::Executor executor(worker_count);
         tf::Taskflow taskflow;
@@ -362,11 +423,13 @@ void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter
             }
             space_cv.notify_all();
             queue_cv.notify_all();
-            reader.join();
+            for (auto& reader : readers)
+                reader.join();
             throw;
         }
 
-        reader.join();
+        for (auto& reader : readers)
+            reader.join();
         if (reader_error)
             rethrow_exception(reader_error);
     }
@@ -445,26 +508,11 @@ void SubstringsConcurrent::truncate()
     if (sz < (ram_size / KEYS_MEM_DIV) / ((sizeof(ResultEl) * 5 / 4) + (minl + maxl) / 2))
         return;
 
-    if (!exact) {
-        // Historical fast path: an approximate frequency threshold. It can
-        // free more entries than requested, including wiping the map when all
-        // frequencies are equal.
-        size_t minv = numeric_limits<size_t>::max();
-        size_t maxv = 0;
-        for (const auto& i : rkeys)
-        {
-            if (i.second < minv)
-                minv = i.second;
-            if (i.second > maxv)
-                maxv = i.second;
-        }
-        const auto lbnd = (maxv - minv) / sz * (sz - vol) + minv;
-        erase_if(rkeys, [=](const auto& i) { return i.second <= lbnd; });
-        return;
-    }
-
-    // Exact mode: keep exactly the `keep` most frequent entries instead of
-    // erasing every entry at or below an integer threshold.
+    // Deterministic: keep exactly the `keep` most frequent entries. The key is
+    // the tie-breaker, so the surviving set does not depend on hash-map
+    // iteration order or on the order in which chunks were merged. This also
+    // replaces the old approximate threshold, which could erase every key when
+    // all frequencies were equal.
     const size_t keep = min(vol, sz);
     const size_t remove_count = sz - keep;
 
@@ -474,7 +522,12 @@ void SubstringsConcurrent::truncate()
         entries.push_back(&item);
 
     nth_element(entries.begin(), entries.begin() + remove_count, entries.end(),
-        [](const auto* l, const auto* r) { return l->second < r->second; });
+        [](const auto* l, const auto* r)
+        {
+            if (l->second != r->second)
+                return l->second < r->second;
+            return l->first < r->first;
+        });
 
     for (size_t i = 0; i < remove_count; ++i)
     {
