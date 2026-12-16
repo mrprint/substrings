@@ -157,6 +157,12 @@ unsigned substrings::default_procs_count()
     return max(perf_logical_cores() * DFLT_THREADS_MULT, 1u);
 }
 
+unsigned substrings::io_stream_cap()
+{
+    const unsigned cores = cpu_topology().physical_cores;
+    return min(IO_STREAM_CAP_MAX, max(1u, cores / 2u));
+}
+
 void SubstringsConcurrent::process_c(const string& path, bool ascii, bool filter, size_t scale,
                                      unsigned procs_count, IoPolicy io_policy)
 {
@@ -271,20 +277,17 @@ void SubstringsConcurrent::process_c_impl(const string& path, bool ascii, bool f
             policy = IoPolicy::Sequential;
         else if (device == DeviceType::NonRotational)
             policy = IoPolicy::Parallel;
-        else if (estms.dv >= IO_PARALLEL_THRESHOLD ||
-                 estms.psize <= worker_count)
-            policy = IoPolicy::Parallel;
         else
             policy = IoPolicy::Sequential;
     }
 
     // Number of independent input streams. io_streams = 0 uses the device-based
     // layout: rotational media gets one reader, non-rotational media at most
-    // IO_STREAM_CAP readers, and the sequential policy always reads in order.
+    // io_stream_cap() readers, and the sequential policy always reads in order.
     size_t stream_count = io_streams
         ? io_streams
         : (policy == IoPolicy::Parallel
-            ? min<size_t>(worker_count, device == DeviceType::Rotational ? size_t{1} : IO_STREAM_CAP)
+            ? min<size_t>(worker_count, device == DeviceType::Rotational ? size_t{1} : io_stream_cap())
             : size_t{1});
     stream_count = max<size_t>(1, min(stream_count, chunks.size()));
 
@@ -472,7 +475,7 @@ SubstringsConcurrent::Estimations SubstringsConcurrent::tune_on_size(const strin
             auto ram = ram_size / WORK_MEM_DIV;
             scale = max(
                 DFLT_SCALE,
-                static_cast<unsigned>((fsize * (maxl - minl + 1) * (sizeof(WorkEl) * 5 / 4)) / (ram * to_skip))
+                static_cast<unsigned>((fsize * (maxl - minl + 1) * KEY_COST) / (ram * to_skip))
             );
         }
         else
@@ -505,15 +508,15 @@ void SubstringsConcurrent::truncate()
     const auto sz = rkeys.size();
     if (vol == 0 || sz == 0 || vol >= sz / 2)
         return;
-    if (sz < (ram_size / KEYS_MEM_DIV) / ((sizeof(ResultEl) * 5 / 4) + (minl + maxl) / 2))
+    if (sz < (ram_size / KEYS_MEM_DIV) / RKEY_COST)
         return;
 
-    // Deterministic: keep exactly the `keep` most frequent entries. The key is
-    // the tie-breaker, so the surviving set does not depend on hash-map
-    // iteration order or on the order in which chunks were merged. This also
-    // replaces the old approximate threshold, which could erase every key when
-    // all frequencies were equal.
-    const size_t keep = min(vol, sz);
+    // Deterministic: keep the most frequent half, but never fewer than the
+    // result pool needs. The key is the tie-breaker, so the surviving set does
+    // not depend on hash-map iteration order or on the order in which chunks
+    // were merged. Pruning gradually avoids the old cliff where crossing the
+    // threshold erased ~177M entries down to a few thousand in one pass.
+    const size_t keep = min(sz, max(vol, sz / 2));
     const size_t remove_count = sz - keep;
 
     vector<const ReducedKeys::value_type*> entries;

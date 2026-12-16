@@ -42,9 +42,10 @@ protected:
         unsigned freq = 0;
     };
 
-    // Exact mode keeps one rolling state per window length. Fast mode keeps
-    // the historical single state, which may recompute for every length switch
-    // but uses much less memory.
+    // One rolling state per window length. A pointer cache keeps the state
+    // used by the current fixed-length run, so repeated same-length windows
+    // take the fast single-state path; alternating lengths still get their own
+    // states and can slide instead of recomputing from scratch.
     struct State {
         std::array<Item, 256> freqs{};
         float entropy = 0.0f;
@@ -54,9 +55,13 @@ protected:
         std::uint8_t chr = 0;
     };
 
-    bool exact;
-    State legacy;
     std::vector<State> states;
+    // Inline state for a run of identical lengths. It is populated once when
+    // the second window of a run arrives, so fixed-length scans keep the old
+    // single-state speed. Alternating lengths use states instead.
+    State legacy;
+    bool legacy_valid = false;
+    std::size_t last_len = 0;
 
 public:
     explicit EntropyCache(bool exact = false);

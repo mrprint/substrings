@@ -50,15 +50,27 @@ namespace substrings
     constexpr auto MIN_ENT = 2.5f;
     constexpr auto MATCH_RATIO = 0.8;
     constexpr auto TRUNC_EVERY = 8u;
+    // Memory budgets. The default target is about 2/3 of physical RAM: one
+    // third for the live per-chunk key maps, one third for the merged key map,
+    // and the rest for buffers, the result pool and allocator overhead.
     constexpr auto WORK_MEM_DIV = 3u;
-    constexpr auto KEYS_MEM_DIV = 5u;
-    constexpr auto DFLT_SCALE = 8u;
-    constexpr auto IO_PARALLEL_THRESHOLD = 1u << 20;
+    constexpr auto KEYS_MEM_DIV = 3u;
 
-    // Upper bound on the independent input streams the default layout opens on
-    // non-rotational media. More readers showed no gain on NVMe; rotational
-    // media always gets a single reader.
-    constexpr auto IO_STREAM_CAP = 8u;
+    // Conservative working-set costs per live entry, including the extra
+    // bucket array that exists during a flat-table resize. A flat hash map
+    // stores (sizeof(value_type) + 1) bytes per slot and keeps 0.4375..0.875
+    // slots occupied, so the raw cost is 28.6..57.1 bytes for a 24-byte
+    // string_view key and 46.9..93.7 bytes for a 40-byte std::string key.
+    // The resize peak adds half of a fresh bucket array. 64/128 leave room for
+    // allocator fragmentation and the string heap.
+    constexpr auto KEY_COST = 64u;
+    constexpr auto RKEY_COST = 128u;
+    constexpr auto DFLT_SCALE = 8u;
+
+    // Default reader count on non-rotational media: half of the physical cores,
+    // with a practical ceiling because NVMe showed no gain beyond 4-8 readers.
+    // Rotational media always gets a single reader.
+    constexpr auto IO_STREAM_CAP_MAX = 8u;
 
     // Chunk count per performance-core logical processor. The chunk layout is
     // fixed by the machine and the RAM budget, never by the requested worker
@@ -73,12 +85,17 @@ namespace substrings
 #ifdef SUBSTRINGS_THREADS_MULT
     constexpr auto DFLT_THREADS_MULT = SUBSTRINGS_THREADS_MULT;
 #else
-    constexpr auto DFLT_THREADS_MULT = 2u;
+    // x1 (16 workers on this 16-thread CPU) won 8 of 12 cold groups and was
+    // best or within noise in the warm sweep; x2 only helped rotational media
+    // by about 1%. It also halves the peak chunk-key memory.
+    constexpr auto DFLT_THREADS_MULT = 1u;
 #endif
 
-    // Parallel is best for SSD/NVMe: each worker reads its own contiguous range.
-    // Sequential is best for HDD: one reader reads chunks in file order and workers
-    // consume a bounded prefetch queue. Auto uses the chunk size as the heuristic.
+    // Parallel is best for SSD/NVMe: chunks are read by several independent
+    // readers. Sequential is best for HDD and for disks whose type cannot be
+    // detected: one reader reads chunks in file order and workers consume a
+    // bounded prefetch queue. Auto picks parallel for non-rotational media and
+    // sequential for rotational or unknown media.
     enum class IoPolicy {
         Auto,
         Parallel,
@@ -93,8 +110,8 @@ namespace substrings
     struct ThreadPlan {
         // 0 means the library default: perf_logical_cores() * DFLT_THREADS_MULT.
         unsigned workers = 0;
-        // 0 means the policy default: one stream per worker up to IO_STREAM_CAP
-        // on non-rotational media, a single reader on rotational media.
+        // 0 means the policy default: up to io_stream_cap() readers on
+        // non-rotational media, a single reader on rotational or unknown media.
         unsigned io_streams = 0;
     };
 #endif
@@ -103,6 +120,10 @@ namespace substrings
     // performance-core logical processors (x1) scaled by DFLT_THREADS_MULT.
     // Exposed so that benchmarks and tests report it instead of recomputing it.
     unsigned default_procs_count();
+
+    // Default cap for independent input streams on non-rotational media:
+    // max(1, physical_cores / 2), limited to IO_STREAM_CAP_MAX.
+    unsigned io_stream_cap();
 
     using Data = std::string;
     using DataView = std::string_view;

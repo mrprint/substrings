@@ -178,9 +178,10 @@ Counts are requested as multiples of **x1**, the number of logical processors of
 the performance cores (`perf_logical_cores()` in `system.cpp`): 16 on an 8-core
 SMT CPU without an efficiency tier, and only the Hyper-Threading count of the P
 cores on a hybrid CPU, where `hardware_concurrency()` would also count the E
-cores. The library default is `perf_logical_cores() * DFLT_THREADS_MULT`, so
-the sweep of `0.5,1,1.5,2` is exactly the question "should the default stay x2
-or become x1". `--workers-list` / `--io-streams-list` request absolute counts
+cores. The library default is `perf_logical_cores() * DFLT_THREADS_MULT`, i.e.
+x1 after the tuning pass (`DFLT_THREADS_MULT == 1`); the sweep of
+`0.5,1,1.5,2` documents why x2 was rejected. `--workers-list` /
+`--io-streams-list` request absolute counts
 instead.
 
 ```powershell
