@@ -340,12 +340,30 @@ namespace {
     }
 
     // CPU ids the process is allowed to run on (taskset/cgroup cpuset included).
-    // CPU_SETSIZE bounds a static cpu_set_t, so machines with more than 1024
-    // processors are outside the supported range.
+    // The affinity mask is sized from _SC_NPROCESSORS_CONF instead of the fixed
+    // CPU_SETSIZE, so machines with more than 1024 CPUs are handled.
     std::vector<unsigned> available_processors()
     {
         std::vector<unsigned> cpus;
 
+#if defined(CPU_ALLOC)
+        long configured = sysconf(_SC_NPROCESSORS_CONF);
+        if (configured <= 0)
+            configured = CPU_SETSIZE;
+
+        const std::size_t count = static_cast<std::size_t>(configured);
+        const std::size_t set_size = CPU_ALLOC_SIZE(count);
+        cpu_set_t* set = CPU_ALLOC(count);
+        if (set != nullptr) {
+            CPU_ZERO_S(set_size, set);
+            if (sched_getaffinity(0, set_size, set) == 0) {
+                for (unsigned cpu = 0; cpu < static_cast<unsigned>(count); ++cpu)
+                    if (CPU_ISSET_S(cpu, set_size, set))
+                        cpus.push_back(cpu);
+            }
+            CPU_FREE(set);
+        }
+#else
         cpu_set_t set;
         CPU_ZERO(&set);
         if (sched_getaffinity(0, sizeof(set), &set) == 0) {
@@ -353,6 +371,7 @@ namespace {
                 if (CPU_ISSET(cpu, &set))
                     cpus.push_back(cpu);
         }
+#endif
 
         if (cpus.empty()) {
             const unsigned fallback = max(1u, thread::hardware_concurrency());
@@ -360,6 +379,59 @@ namespace {
                 cpus.push_back(cpu);
         }
         return cpus;
+    }
+
+    // Fallback for kernels or containers where sysfs topology is unavailable.
+    // /proc/cpuinfo still normally exposes the physical id and core id pair.
+    unsigned physical_cores_from_proc()
+    {
+        std::ifstream file("/proc/cpuinfo");
+        if (!file)
+            return 0;
+
+        std::set<std::string> cores;
+        std::string package, core;
+
+        auto flush = [&]() {
+            if (!package.empty() && !core.empty())
+                cores.insert(package + ":" + core);
+            package.clear();
+            core.clear();
+        };
+
+        std::string line;
+        while (std::getline(file, line)) {
+            const auto colon = line.find(':');
+            if (colon == std::string::npos)
+                continue;
+
+            std::string key = line.substr(0, colon);
+            const auto key_first = key.find_first_not_of(" \t");
+            if (key_first == std::string::npos)
+                continue;
+            const auto key_last = key.find_last_not_of(" \t");
+            key = key.substr(key_first, key_last - key_first + 1);
+
+            std::string value = line.substr(colon + 1);
+            const auto value_first = value.find_first_not_of(" \t");
+            if (value_first == std::string::npos)
+                continue;
+            value = value.substr(value_first);
+            const auto value_last = value.find_last_not_of(" \t\r");
+            if (value_last != std::string::npos)
+                value = value.substr(0, value_last + 1);
+
+            if (key == "processor") {
+                flush();
+            } else if (key == "physical id") {
+                package = value;
+            } else if (key == "core id") {
+                core = value;
+            }
+        }
+        flush();
+
+        return cores.empty() ? 0 : static_cast<unsigned>(cores.size());
     }
 
     CpuTopology probe_topology()
@@ -374,6 +446,7 @@ namespace {
         // no core_type at all and only the maximum clock per CPU.
         std::vector<unsigned> types, frequencies;
         std::set<string> cores;
+        unsigned topology_cpus = 0;
 
         // Only the processors this process may run on are inspected, so a
         // container with a narrow cpuset does not inherit the host topology.
@@ -382,17 +455,22 @@ namespace {
             if (!file_exists(cpu_dir + "/topology/core_id"))
                 continue;
 
+            ++topology_cpus;
             types.push_back(read_uint_file(cpu_dir + "/topology/core_type"));
             frequencies.push_back(read_uint_file(cpu_dir + "/cpufreq/cpuinfo_max_freq"));
 
             // SMT siblings share thread_siblings_list, so it identifies a core.
-            string core_key = read_string_file(cpu_dir + "/topology/thread_siblings_list");
-            if (core_key.empty()) {
-                core_key =
-                    to_string(read_uint_file(cpu_dir + "/topology/physical_package_id")) +
-                    ":" + to_string(read_uint_file(cpu_dir + "/topology/core_id"));
+            const string siblings = read_string_file(cpu_dir + "/topology/thread_siblings_list");
+            if (!siblings.empty()) {
+                cores.insert("s:" + siblings);
+            } else {
+                const string core_id = read_string_file(cpu_dir + "/topology/core_id");
+                if (!core_id.empty()) {
+                    const string package =
+                        read_string_file(cpu_dir + "/topology/physical_package_id");
+                    cores.insert(package + ":" + core_id);
+                }
             }
-            cores.insert(core_key);
         }
 
         bool atom = false, performance = false;
@@ -441,8 +519,20 @@ namespace {
         }
 
         topo.perf_logical_processors = max(1u, min(perf, topo.logical_processors));
-        const unsigned cores_found =
-            cores.empty() ? topo.logical_processors : static_cast<unsigned>(cores.size());
+
+        unsigned cores_found = 0;
+        if (topology_cpus == cpus.size() && !cores.empty()) {
+            cores_found = static_cast<unsigned>(cores.size());
+        } else {
+            // Partial or missing sysfs topology: use /proc/cpuinfo, and if that
+            // is unavailable fall back to the logical count rather than a
+            // meaningless single core.
+            const unsigned proc_cores = physical_cores_from_proc();
+            cores_found = proc_cores != 0 ? proc_cores : topo.logical_processors;
+        }
+        if (cores_found == 0)
+            cores_found = topo.logical_processors;
+
         topo.physical_cores = min(cores_found, topo.logical_processors);
         return topo;
     }
