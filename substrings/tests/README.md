@@ -246,13 +246,90 @@ Build separate directories with different combinations. The helper script does t
 .\substrings\tests\build_benchmark_variants.ps1
 ```
 
-It builds `o2`, `avx2`, `ipo`, and `default` variants under `build-bench-variants/`. Their executables are:
+It builds `o2`, `avx2`, `ipo`, and `default` variants under `build-bench-variants/`
+and stages them for the runner scripts:
 
 ```text
-build-bench-variants\o2\substrings\tests\Release\substrings_benchmarks.exe
-build-bench-variants\avx2\substrings\tests\Release\substrings_benchmarks.exe
-build-bench-variants\ipo\substrings\tests\Release\substrings_benchmarks.exe
-build-bench-variants\default\substrings\tests\Release\substrings_benchmarks.exe
+build-bench-variants\variants\o2\substrings_benchmarks.exe
+build-bench-variants\variants\avx2\substrings_benchmarks.exe
+build-bench-variants\variants\ipo\substrings_benchmarks.exe
+build-bench-variants\variants\default\substrings_benchmarks.exe
+```
+
+LLVM/clang-cl variants are optional:
+
+```powershell
+.\substrings\tests\build_benchmark_variants.ps1 -BuildLlvm
+```
+
+They use `tests/benchmark_clang/CMakeLists.txt` and are staged as:
+
+```text
+build-bench-variants\variants\clangcl\substrings_benchmarks.exe
+build-bench-variants\variants\clangcl_o2\substrings_benchmarks.exe
+build-bench-variants\variants\clangcl_avx2\substrings_benchmarks.exe
+build-bench-variants\variants\clangcl_ipo\substrings_benchmarks.exe
+```
+
+### Ported benchmark runners
+
+The path-independent benchmark runners from the local benchmark package live in
+this folder. They use repository-local data under `tests/data/benchmarks`,
+variant executables under `build-bench-variants/variants`, and CSV results under
+`tests/results`. The disk phase that compares fixed NVMe/HDD folders is not
+ported because it intentionally depends on machine paths.
+
+`benchmark_common.ps1` exposes the shared benchmark execution functions.
+`run_benchmark_cpu.ps1` and `run_benchmark_threads.ps1` call them with
+repository-local paths; the `substrings_bench` package calls the same functions
+with its fixed `C:`/`E:` test paths and its staged package-local variants.
+
+Run the CPU variant comparison:
+
+```powershell
+.\substrings\tests\run_benchmark_cpu.ps1 -GenerateData
+```
+
+Generate 12 MiB files, rebuild the variants if needed, and run `process`,
+`concurrent` and `entropy` for each staged variant. The result is written to
+`tests/results/cpu_results.csv`.
+
+Run the warm thread-matrix sweep:
+
+```powershell
+.\substrings\tests\run_benchmark_threads.ps1 -GenerateData
+.\substrings\tests\analyze_benchmark_threads.ps1
+```
+
+The sweep writes `tests/results/threads_results.csv`. The analyzer groups the
+results by phase, disk, build and policy, then compares x1 and x2 workers and
+the stream counts. Use `-WorkersMult`, `-StreamsMult`, `-Workers` or `-Streams`
+to request a smaller or absolute grid.
+
+The ported runners also have `.cmd` wrappers:
+
+```text
+run_benchmark_cpu.cmd
+run_benchmark_threads.cmd
+analyze_benchmark_threads.cmd
+build_benchmark_variants.cmd
+build_benchmark_helpers.cmd
+```
+
+The path-independent helper sources are under `tests/benchmark_helpers`:
+
+```text
+genfile.cpp
+disktype.cpp
+```
+
+`genfile` is an optional alternative to `generate_benchmark_data.py`; `disktype`
+reports the device type for any path passed to it. The disk benchmark that uses
+the helper for fixed `C:` and `E:` folders is not ported. Build the helpers
+with:
+
+```powershell
+.\substrings\tests\build_benchmark_helpers.ps1
 ```
 
 ### Benchmark suite plan

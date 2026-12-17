@@ -29,8 +29,8 @@ HERE = Path(__file__).resolve().parent
 DATA = HERE / "data" / "benchmarks"
 
 
-def write_bytes(name: str, data: bytes) -> None:
-    (DATA / name).write_bytes(data)
+def write_bytes(out_dir: Path, name: str, data: bytes) -> None:
+    (out_dir / name).write_bytes(data)
 
 
 def make_uniform8(size: int, seed: int) -> bytes:
@@ -50,13 +50,17 @@ def io_name(size: int) -> str:
     return f"io_{size}.bin"
 
 
-def write_repeated(name: str, size: int) -> None:
+def cpu_name(kind: str, mib: int) -> str:
+    return f"{kind}_{mib}mb.bin"
+
+
+def write_repeated(out_dir: Path, name: str, size: int) -> None:
     """Write a deterministic byte pattern without holding the whole file in memory."""
     pattern = bytes(range(8))
     chunk = pattern * (1 << 20 // len(pattern))
     remaining = size
 
-    with (DATA / name).open("wb") as file:
+    with (out_dir / name).open("wb") as file:
         while remaining:
             part = chunk[:min(remaining, len(chunk))]
             file.write(part)
@@ -76,22 +80,42 @@ def main() -> None:
         default=[],
         help="Optional large I/O sizes in bytes, for example 67108864 536870912.",
     )
+    parser.add_argument(
+        "--cpu-mb",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Optional CPU sizes in MiB, for example 12.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Optional output directory. Defaults to tests/data/benchmarks.",
+    )
     args = parser.parse_args()
 
-    DATA.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.data_dir) if args.data_dir else DATA
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    write_bytes("uniform8_small.bin", make_uniform8(args.small, args.seed))
-    write_bytes("uniform8_medium.bin", make_uniform8(args.medium, args.seed + 1))
-    write_bytes("uniform8_large.bin", make_uniform8(args.large, args.seed + 2))
-    write_bytes("random_small.bin", make_random(args.small, args.seed + 3))
-    write_bytes("random_medium.bin", make_random(args.medium, args.seed + 4))
+    write_bytes(out_dir, "uniform8_small.bin", make_uniform8(args.small, args.seed))
+    write_bytes(out_dir, "uniform8_medium.bin", make_uniform8(args.medium, args.seed + 1))
+    write_bytes(out_dir, "uniform8_large.bin", make_uniform8(args.large, args.seed + 2))
+    write_bytes(out_dir, "random_small.bin", make_random(args.small, args.seed + 3))
+    write_bytes(out_dir, "random_medium.bin", make_random(args.medium, args.seed + 4))
+
+    for mib in args.cpu_mb:
+        if mib <= 0:
+            raise ValueError("--cpu-mb values must be positive")
+        size = mib * 1024 * 1024
+        write_bytes(out_dir, cpu_name("uniform8", mib), make_uniform8(size, args.seed + 10 + mib))
+        write_bytes(out_dir, cpu_name("random", mib), make_random(size, args.seed + 110 + mib))
 
     for size in args.io_sizes:
         if size <= 0:
             raise ValueError("--io-sizes values must be positive")
-        write_repeated(io_name(size), size)
+        write_repeated(out_dir, io_name(size), size)
 
-    print(f"generated {len(list(DATA.iterdir()))} benchmark files in {DATA}")
+    print(f"generated {len(list(out_dir.iterdir()))} benchmark files in {out_dir}")
 
 
 if __name__ == "__main__":
