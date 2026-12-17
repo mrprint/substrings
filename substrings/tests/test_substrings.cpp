@@ -39,6 +39,12 @@
 #include "FastLog2.hpp"
 #include "system.hpp"
 
+// The escape helper is an internal function of main.cpp. Including the
+// file keeps it unexported and lets the tests call it directly.
+#define main substrings_main_for_escape_tests
+#include "../main.cpp"
+#undef main
+
 namespace
 {
     using namespace substrings;
@@ -857,6 +863,47 @@ namespace
               "exact matcher only stores accepted candidates");
     }
 
+    void test_python_bytes_repr()
+    {
+        check(::python_bytes_repr("").empty(),
+              "escape empty data to empty output");
+        check(::python_bytes_repr("hello") == "hello",
+              "escape printable ASCII unchanged");
+        check(::python_bytes_repr(" hello ") == " hello ",
+              "escape spaces unchanged");
+        check(::python_bytes_repr("a'b\"c") == "a'b\"c",
+              "escape quotes unchanged without wrapper");
+        check(::python_bytes_repr("\\") == "\\\\",
+              "escape backslash");
+        check(::python_bytes_repr("\n\r\t") == "\\n\\r\\t",
+              "escape newline, carriage return and tab");
+        check(::python_bytes_repr(std::string(1, '\0')) == "\\x00",
+              "escape NUL byte");
+        check(::python_bytes_repr(std::string(1, '\x0b')) == "\\x0b",
+              "escape vertical tab as hex");
+        check(::python_bytes_repr(std::string(1, '\x7f')) == "\\x7f",
+              "escape DEL byte");
+        check(::python_bytes_repr(std::string(1, static_cast<char>(0x80))) == "\\x80",
+              "escape high byte lowercase");
+        check(::python_bytes_repr(std::string(1, static_cast<char>(0xff))) == "\\xff",
+              "escape 255 lowercase");
+
+        std::string combined = "A";
+        combined += static_cast<char>(0);
+        combined += "B";
+        combined += static_cast<char>(0x80);
+        combined += '\\';
+        combined += '\n';
+        combined += '\t';
+
+        std::string expected = "A\\x00B\\x80";
+        expected += "\\\\";
+        expected += "\\n";
+        expected += "\\t";
+        check(::python_bytes_repr(combined) == expected,
+              "escape a mixed printable and control sequence");
+    }
+
     void run_tests()
     {
         test_process_all_starts();
@@ -883,6 +930,7 @@ namespace
         test_fast_log2();
         test_matcher();
         test_matcher_suppression_modes();
+        test_python_bytes_repr();
         test_process_entropy_modes();
 
         test_concurrent_counts();

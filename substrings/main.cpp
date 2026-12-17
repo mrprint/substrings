@@ -24,14 +24,21 @@
 #include <fstream>
 #include <filesystem>
 #include <clocale>
+#include <string>
 // #include <format>
-#include <absl/strings/escaping.h>
 #include "Substrings.hpp"
 #include "cli.hpp"
 #include "timeit.hpp"
 
 using namespace std;
 using namespace substrings;
+
+namespace
+{
+    // Python-style bytes escaping without the b'...' wrapper. Printable
+    // ASCII stays visible, while control bytes become \n, \r, \t or \xNN.
+    std::string python_bytes_repr(const std::string& data);
+}
 
 int main(int argc, char* argv[])
 {
@@ -49,14 +56,14 @@ int main(int argc, char* argv[])
         subs.process_c(input_file, ascii, !nofilter, scale, 0, io_policy);
         for (auto&& [key, value] : subs.top_c())
         {
-            cout << value << " \t" << absl::CHexEscape(key) << '\n';
+            cout << value << " \t" << python_bytes_repr(key) << '\n';
             // cout << value << " \t" << format("[{:?}]", key) << '\n'; // requires c++23
         }
 #else
         subs.process_file(input_file);
         for (auto&& [key, value] : subs.top(top))
         {
-            cout << value << " \t" << absl::CHexEscape(key) << '\n';
+            cout << value << " \t" << python_bytes_repr(key) << '\n';
             // cout << value << " \t" << format("[{:?}]", key) << '\n'; // requires c++23
         }
 #endif
@@ -73,4 +80,34 @@ int main(int argc, char* argv[])
     return 0;
 }
 
+namespace
+{
+    std::string python_bytes_repr(const std::string& data)
+    {
+        std::string out;
+        out.reserve(data.size() * 4);
 
+        static constexpr char hex[] = "0123456789abcdef";
+        for (unsigned char c : data)
+        {
+            if (c == '\\')
+                out += "\\\\";
+            else if (c == '\n')
+                out += "\\n";
+            else if (c == '\r')
+                out += "\\r";
+            else if (c == '\t')
+                out += "\\t";
+            else if (c >= 0x20 && c <= 0x7e)
+                out += static_cast<char>(c);
+            else
+            {
+                out += "\\x";
+                out += hex[c >> 4];
+                out += hex[c & 0x0f];
+            }
+        }
+
+        return out;
+    }
+}

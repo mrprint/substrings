@@ -57,8 +57,6 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION_RELEASE "TRUE"
 )
 
-find_package(absl CONFIG REQUIRED)
-
 ################################################################################
 # Include directories
 ################################################################################
@@ -149,7 +147,6 @@ endif()
 # Dependencies
 ################################################################################
 set(ADDITIONAL_LIBRARY_DEPENDENCIES
-    "absl::strings;"
     "$<$<NOT:$<BOOL:${MSVC}>>:-latomic>"
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE "${ADDITIONAL_LIBRARY_DEPENDENCIES}")

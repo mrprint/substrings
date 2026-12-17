@@ -80,10 +80,11 @@ Example:
 2 	test test
 ```
 
-The sequence is C-escaped by Abseil `CHexEscape`: printable bytes are printed
-as-is, backslash and common control characters use `\\`, `\"`, `\n`, `\r` and
-`\t`, and other non-printable bytes use `\xNN`. Sorting is by descending count;
-equal counts are ordered by descending byte order of the sequence.
+The sequence is escaped like Python bytes without the `b'...'` wrapper:
+printable ASCII bytes, including quotes and spaces, are printed as-is;
+`\n`, `\r`, `\t` and `\\` use short escapes; all other bytes use lowercase
+`\xNN`. Spaces can be hard to see in the output. Sorting is by descending
+count; equal counts are ordered by descending byte order of the sequence.
 
 The progress indicator and the timing messages (`Calculation time is ...`,
 `Total time is ...`) go to standard error, so redirecting standard output gives
@@ -94,8 +95,6 @@ clean result data. The timing lines are printed only in Release builds.
 - A C++23 compiler with generator support. GCC 14+ and a recent MSVC are known
   to work; the MSVC build uses `<experimental/generator>`.
 - CMake 3.16 or newer.
-- Abseil's string library (`absl::strings`), found through `find_package(absl
-  CONFIG REQUIRED)`, for example from vcpkg.
 - The submodules `cxxopts`, `parallel-hashmap`, `difflib` and the project's
   `taskflow` fork.
 
@@ -111,10 +110,10 @@ Initialize the submodules first:
 git submodule update --init --recursive
 ```
 
-Windows with vcpkg (the triplet must contain `absl`):
+Windows:
 
 ```powershell
-cmake -S . -B build -DCMAKE_PREFIX_PATH="<vcpkg-root>/installed/x64-windows-static-md"
+cmake -S . -B build
 cmake --build build --config Release
 ```
 
@@ -260,7 +259,7 @@ The tests are not built by default. Enable `SUBSTRINGS_BUILD_TESTS=ON` and build
 the separate Release target:
 
 ```powershell
-cmake -S . -B build-tests-release -DSUBSTRINGS_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="<vcpkg-root>/installed/x64-windows-static-md"
+cmake -S . -B build-tests-release -DSUBSTRINGS_BUILD_TESTS=ON
 cmake --build build-tests-release --config Release --target substrings_tests
 ctest --test-dir build-tests-release/substrings -C Release --output-on-failure
 ```

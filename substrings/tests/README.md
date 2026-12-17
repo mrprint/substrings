@@ -17,10 +17,10 @@ The script creates small deterministic datasets in `tests/data/`:
 
 ## 2. Build the tests (Release, separate target)
 
-Run from the repository root. Point CMake at the installed vcpkg triplet that matches the project build settings, for example `x64-windows-static-md` (the triplet containing `absl`). Replace `<vcpkg-root>` with your vcpkg installation:
+Run from the repository root:
 
 ```powershell
-cmake -S . -B build-tests-release -DSUBSTRINGS_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="<vcpkg-root>/installed/x64-windows-static-md"
+cmake -S . -B build-tests-release -DSUBSTRINGS_BUILD_TESTS=ON
 cmake --build build-tests-release --config Release --target substrings_tests
 ```
 
@@ -55,6 +55,7 @@ On Linux/macOS the path is `build-tests-release/substrings/tests/substrings_test
 - `sequential` I/O on an empty file;
 - `FastLog2` accuracy;
 - `Matcher`;
+- `python_bytes_repr()` escaping without the `b'...'` wrapper;
 - file splitting: `tune_on_size` and `slice`.
 
 ## 5. Contract checks
@@ -74,14 +75,14 @@ These checks now pass and serve as regression guards for the same boundaries. Th
 The test executable is built as its own CMake target:
 
 ```powershell
-cmake -S . -B build-tests-release -DSUBSTRINGS_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="<vcpkg-root>/installed/x64-windows-static-md"
+cmake -S . -B build-tests-release -DSUBSTRINGS_BUILD_TESTS=ON
 cmake --build build-tests-release --config Release --target substrings_tests
 ```
 
 A normal release build of the main program does not build the tests:
 
 ```powershell
-cmake -S . -B build-release -DCMAKE_PREFIX_PATH="<vcpkg-root>/installed/x64-windows-static-md"
+cmake -S . -B build-release
 cmake --build build-release --config Release
 ```
 
@@ -242,7 +243,7 @@ The benchmark target has four CMake options:
 Build separate directories with different combinations. The helper script does this:
 
 ```powershell
-.\substrings\tests\build_benchmark_variants.ps1 -VcpkgRoot <vcpkg-root>
+.\substrings\tests\build_benchmark_variants.ps1
 ```
 
 It builds `o2`, `avx2`, `ipo`, and `default` variants under `build-bench-variants/`. Their executables are:

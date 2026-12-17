@@ -1,6 +1,6 @@
 # Build separate benchmark variants with different compiler flags.
 # Run from the repository root:
-#   .\substrings\tests\build_benchmark_variants.ps1 -VcpkgRoot <vcpkg-root>
+#   .\substrings\tests\build_benchmark_variants.ps1
 #
 # The variants are:
 #   o2      - /O2 only, no AVX2, no IPO
@@ -9,15 +9,16 @@
 #   default - /O2 /Ob2 /Oi /arch:AVX2, IPO
 
 param(
-    [Parameter(Mandatory = $true)]
-    [string] $VcpkgRoot,
-
+    [string] $VcpkgRoot = "",
     [string] $BuildRoot = "build-bench-variants"
 )
 
 $ErrorActionPreference = "Stop"
 
-$prefix = Join-Path $VcpkgRoot "installed/x64-windows-static-md"
+$prefix = ""
+if ($VcpkgRoot) {
+    $prefix = Join-Path $VcpkgRoot "installed/x64-windows-static-md"
+}
 
 $variants = @(
     @{ Name = "o2";      Optimization = "o2";   Avx2 = "OFF"; Ipo = "OFF" },
@@ -31,12 +32,18 @@ foreach ($variant in $variants) {
 
     Write-Host "== $($variant.Name): $dir =="
 
-    cmake -S . -B $dir `
-        -DSUBSTRINGS_BUILD_TESTS=ON `
-        -DCMAKE_PREFIX_PATH="$prefix" `
-        -DSUBSTRINGS_BENCH_OPTIMIZATION=$($variant.Optimization) `
-        -DSUBSTRINGS_BENCH_AVX2=$($variant.Avx2) `
-        -DSUBSTRINGS_BENCH_IPO=$($variant.Ipo)
+    $cmakeArgs = @(
+        "-S", ".",
+        "-B", $dir,
+        "-DSUBSTRINGS_BUILD_TESTS=ON",
+        "-DSUBSTRINGS_BENCH_OPTIMIZATION=$($variant.Optimization)",
+        "-DSUBSTRINGS_BENCH_AVX2=$($variant.Avx2)",
+        "-DSUBSTRINGS_BENCH_IPO=$($variant.Ipo)"
+    )
+    if ($prefix) {
+        $cmakeArgs += "-DCMAKE_PREFIX_PATH=$prefix"
+    }
+    cmake @cmakeArgs
 
     cmake --build $dir --config Release --target substrings_benchmarks
 
