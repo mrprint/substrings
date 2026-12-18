@@ -22,6 +22,7 @@
 
 #if defined(_MSC_BUILD) || defined(__MINGW32__)
 #include <windows.h>
+#include <psapi.h>
 #include <winioctl.h>
 #include <filesystem>
 #include <bit>
@@ -123,6 +124,14 @@ size_t get_ram_size()
         return static_cast<size_t>(statex.ullTotalPhys);
     }();
     return ram_size;
+}
+
+size_t peak_rss_size()
+{
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return 0;
+    return static_cast<size_t>(counters.PeakWorkingSetSize);
 }
 
 namespace {
@@ -311,6 +320,28 @@ size_t get_ram_size()
     }();
     return ram_size;
 }
+
+#if defined(__linux__)
+std::size_t peak_rss_size()
+{
+    ifstream file("/proc/self/status");
+    string line;
+    while (getline(file, line))
+    {
+        if (line.starts_with("VmHWM:"))
+        {
+            const string value = line.substr(6);
+            return static_cast<std::size_t>(stoull(value) * 1024ull);
+        }
+    }
+    return 0;
+}
+#else
+std::size_t peak_rss_size()
+{
+    return 0;
+}
+#endif
 
 #if defined(__linux__)
 

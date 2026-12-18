@@ -61,4 +61,7 @@ const CpuTopology& cpu_topology();
 unsigned perf_logical_cores();
 
 std::size_t get_ram_size();
+// Peak resident set size of this process in bytes, or 0 when the platform
+// does not expose it.
+std::size_t peak_rss_size();
 DeviceType detect_device_type(const std::string& path);

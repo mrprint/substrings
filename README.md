@@ -86,9 +86,26 @@ printable ASCII bytes, including quotes and spaces, are printed as-is;
 `\xNN`. Spaces can be hard to see in the output. Sorting is by descending
 count; equal counts are ordered by descending byte order of the sequence.
 
-The progress indicator and the timing messages (`Calculation time is ...`,
-`Total time is ...`) go to standard error, so redirecting standard output gives
-clean result data. The timing lines are printed only in Release builds.
+The progress indicator and the run reports go to standard error, so redirecting
+standard output gives clean result data. Reports are printed only in Release
+builds. `--quiet` suppresses the reports and the progress indicator, and
+`--no-progress` suppresses only the indicator.
+
+Before the scan the tool prints the effective run plan: the file and its size,
+the mode, the probed window lengths, the filters, the per-chunk drop setting,
+the worker and chunk layout, the resolved I/O policy and device type, and the
+memory budgets. This makes visible what the options actually resolve to; for
+example, `--scale 0` is replaced by a heuristic value, and `--io-policy auto`
+becomes `parallel` or `sequential`.
+
+After the scan the tool prints a summary: total and calculation time, scan
+throughput, start positions, evaluated windows and windows that passed the
+filters, filter rejections, key-map sizes, drop and truncation losses, the
+candidate pool and the number of printed and suppressed results, and peak
+memory. The summary warns when fast
+mode discarded keys or truncated the merged map, because the counts are then
+lower bounds. `--stats` adds the chunk count and the reader/worker busy time
+summed over threads.
 
 ## Requirements
 
@@ -160,6 +177,9 @@ substrings --help
 | `-e, --exact` | off | Exact mode: implies `--skip 1`, `--drop 0` and `--nofilter`. Explicitly passing a conflicting `--skip` or `--drop` is an error. |
 | `-s, --scale N` | 0 | Chunk-count multiplier. `0` lets the tool choose it from file size and RAM. Larger values mean more, smaller chunks and more parallel work. |
 | `--io-policy P` | auto | `auto`, `parallel` or `sequential`. |
+| `--stats` | off | Add detailed run statistics to the summary. |
+| `-q, --quiet` | off | Suppress progress and run reports; print only results. |
+| `--no-progress` | off | Do not print the progress indicator. |
 
 Invalid arguments or a missing file print the help text and exit with status 1.
 Runtime failures (for example an unreadable file) exit with status 2. A normal

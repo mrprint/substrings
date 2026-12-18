@@ -21,7 +21,7 @@ set(Header_files
     "FastLog2.hpp"
     "Matcher.hpp"
     "Substrings.hpp"
-    "timeit.hpp"
+    "timing.hpp"
     "system.hpp"
     "cli.hpp"
 )
@@ -78,7 +78,6 @@ if(MSVC)
         ">"
         "$<$<CONFIG:Release>:"
             "NDEBUG;"
-            "TIME_IT;"
             "_MBCS"
         ">"
         "_CONSOLE"
@@ -91,7 +90,6 @@ else()
         ">"
         "$<$<CONFIG:Release>:"
             "NDEBUG;"
-            "TIME_IT;"
         ">"
     )
 endif()
@@ -148,6 +146,9 @@ endif()
 ################################################################################
 set(ADDITIONAL_LIBRARY_DEPENDENCIES
     "$<$<NOT:$<BOOL:${MSVC}>>:-latomic>"
+    # GetProcessMemoryInfo() for peak_rss_size() on MinGW builds; harmless
+    # in MSVC builds, where psapi.h maps the call to K32 in kernel32.
+    "$<$<PLATFORM_ID:Windows>:psapi>"
 )
 target_link_libraries(${PROJECT_NAME} PRIVATE "${ADDITIONAL_LIBRARY_DEPENDENCIES}")
 

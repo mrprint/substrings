@@ -28,7 +28,7 @@
 // #include <format>
 #include "Substrings.hpp"
 #include "cli.hpp"
-#include "timeit.hpp"
+#include "timing.hpp"
 
 using namespace std;
 using namespace substrings;
@@ -42,10 +42,10 @@ namespace
 
 int main(int argc, char* argv[])
 {
-    TimeIt time_it("Total time is");
-
     ios_base::sync_with_stdio(false);
     setlocale(LC_ALL, "");
+
+    const auto total_start = chrono::steady_clock::now();
 
     try {
         if (!handle_args(argc, argv))
@@ -53,21 +53,37 @@ int main(int argc, char* argv[])
 
         SubstringsConcurrent subs(lmin, lmax, skip, drop, top, exact);
 #if !defined(_DEBUG) && !defined(DEBUG)
-        subs.process_c(input_file, ascii, !nofilter, scale, 0, io_policy);
+        const auto plan = subs.make_plan(input_file, scale, 0, io_policy);
+        if (!quiet)
+            print_run_header(plan);
+
+        subs.process_c(input_file, ascii, !nofilter, plan);
+
+        size_t printed = 0;
         for (auto&& [key, value] : subs.top_c())
         {
             cout << value << " \t" << python_bytes_repr(key) << '\n';
             // cout << value << " \t" << format("[{:?}]", key) << '\n'; // requires c++23
+            ++printed;
+        }
+        cout.flush();
+
+        if (!quiet)
+        {
+            const double total_ms =
+                milliseconds_between(total_start, chrono::steady_clock::now());
+            print_run_summary(subs.stats(), total_ms, peak_rss_size(), printed);
         }
 #else
+        // Debug builds keep the single-threaded whole-file path for stepping.
         subs.process_file(input_file);
         for (auto&& [key, value] : subs.top(top))
         {
             cout << value << " \t" << python_bytes_repr(key) << '\n';
             // cout << value << " \t" << format("[{:?}]", key) << '\n'; // requires c++23
         }
-#endif
         cout.flush();
+#endif
     }
     catch (const exception &ex) {
         cerr << "Exception occured: " << ex.what() << endl;

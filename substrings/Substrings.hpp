@@ -42,6 +42,7 @@ namespace generator_ns = std;
 #endif
 
 #include <phmap.h>
+#include "system.hpp"
 
 namespace substrings
 {
@@ -133,6 +134,65 @@ namespace substrings
     using Result = std::vector<ResultEl>;
     using ReducedKeys = phmap::flat_hash_map<Data, std::size_t>;
 
+    // Per-chunk counters. process() fills them while scanning; process_c()
+    // sums them over all chunks.
+    struct ScanStats
+    {
+        std::size_t starts = 0;
+        std::size_t probes = 0;
+        std::size_t entropy_rejected = 0;
+        std::size_t ascii_rejected = 0;
+        std::size_t keys = 0;
+        std::size_t occurrences = 0;
+
+        void add(const ScanStats& other)
+        {
+            starts += other.starts;
+            probes += other.probes;
+            entropy_rejected += other.entropy_rejected;
+            ascii_rejected += other.ascii_rejected;
+            keys += other.keys;
+            occurrences += other.occurrences;
+        }
+    };
+
+    // Fate of the merged key map. dropped_keys counts key-chunk pairs removed
+    // by the per-chunk frequency filter, so one key can be counted once per
+    // chunk in which it occurred.
+    struct MergeStats
+    {
+        std::size_t dropped_keys = 0;
+        std::size_t peak_keys = 0;
+        std::size_t before_prune_keys = 0;
+        std::size_t pruned_keys = 0;
+        std::size_t truncations = 0;
+        std::size_t truncated_keys = 0;
+        std::size_t final_keys = 0;
+    };
+
+    // Fate of the candidate pool consumed by top_c().
+    struct TopStats
+    {
+        std::size_t pool = 0;
+        std::size_t examined = 0;
+        std::size_t accepted = 0;
+        std::size_t suppressed = 0;
+    };
+
+    struct RunStats
+    {
+        ScanStats scan;
+        MergeStats merge;
+        TopStats top;
+        std::size_t file_size = 0;
+        std::size_t chunks = 0;
+        // Busy time summed over reader threads and worker threads. The two
+        // overlap, so neither is a wall-clock share of calculation_ms.
+        double read_ms = 0.0;
+        double process_ms = 0.0;
+        double calculation_ms = 0.0;
+    };
+
     class Substrings
     {
     protected:
@@ -145,9 +205,9 @@ namespace substrings
     public:
         Substrings(std::size_t minl, std::size_t maxl, unsigned to_skip, bool exact = false);
         virtual ~Substrings();
-        void process_file(const std::string& path, bool ascii = false, bool filter = true);
-        void process(DataView data, bool ascii = false, bool filter = true,
-                     std::size_t start_limit = std::numeric_limits<std::size_t>::max());
+        ScanStats process_file(const std::string& path, bool ascii = false, bool filter = true);
+        ScanStats process(DataView data, bool ascii = false, bool filter = true,
+                          std::size_t start_limit = std::numeric_limits<std::size_t>::max());
         auto top(std::size_t amount)
         {
             top_w(result, keys, amount);
@@ -176,6 +236,49 @@ namespace substrings
     };
 
     class SubstringsConcurrent: public Substrings {
+    public:
+        // Everything process_c() resolves before it starts: chunk layout,
+        // worker/stream counts, I/O policy and memory budgets. main() prints it
+        // before the scan so the user sees the effective settings, not only the
+        // command line.
+        struct Plan
+        {
+            std::size_t file_size = 0;
+            unsigned chunk_pool = 0;
+            std::size_t chunks = 0;
+            std::size_t chunk_bytes = 0;
+            std::size_t tail_bytes = 0;
+            unsigned workers = 0;
+            unsigned streams = 0;
+            unsigned queue_limit = 0;
+            IoPolicy requested_policy = IoPolicy::Auto;
+            IoPolicy io_policy = IoPolicy::Auto;
+            DeviceType device = DeviceType::Unknown;
+            std::size_t ram_size = 0;
+            std::size_t chunk_budget = 0;
+            std::size_t merged_budget = 0;
+            std::size_t truncate_threshold = 0;
+            unsigned drop_volume = 0;
+            bool drop_forced_off = false;
+            bool exact = false;
+        };
+
+        SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount, bool exact = false);
+        virtual ~SubstringsConcurrent();
+        Plan make_plan(const std::string& path, std::size_t scale = 1,
+                       unsigned procs_count = 0, IoPolicy io_policy = IoPolicy::Auto);
+        void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0, IoPolicy io_policy = IoPolicy::Auto);
+        void process_c(const std::string& path, bool ascii, bool filter, const Plan& plan);
+#if defined(SUBSTRINGS_THREAD_SPLIT)
+        // Bench-only entry point: CPU worker count and input stream count are
+        // requested independently. io_streams = 0 keeps the policy default.
+        void process_c(const std::string& path, bool ascii, bool filter, std::size_t scale, const ThreadPlan& plan, IoPolicy io_policy = IoPolicy::Auto);
+#endif
+        generator_ns::generator<ResultEl> top_c();
+        const RunStats& stats() const
+        {
+            return run_stats;
+        }
     protected:
         struct Estimations {
             std::size_t psize, dv, md;
@@ -187,24 +290,16 @@ namespace substrings
         std::size_t amount;
         unsigned drop_volume;
         unsigned trunc_cnt;
-    public:
-        SubstringsConcurrent(std::size_t minl, std::size_t maxl, unsigned to_skip, unsigned drop_volume, std::size_t amount, bool exact = false);
-        virtual ~SubstringsConcurrent();
-        void process_c(const std::string& path, bool ascii = false, bool filter = true, std::size_t scale = 1, unsigned procs_count = 0, IoPolicy io_policy = IoPolicy::Auto);
-#if defined(SUBSTRINGS_THREAD_SPLIT)
-        // Bench-only entry point: CPU worker count and input stream count are
-        // requested independently. io_streams = 0 keeps the policy default.
-        void process_c(const std::string& path, bool ascii, bool filter, std::size_t scale, const ThreadPlan& plan, IoPolicy io_policy = IoPolicy::Auto);
-#endif
-        generator_ns::generator<ResultEl> top_c();
-    protected:
-        void process_c_impl(const std::string& path, bool ascii, bool filter, std::size_t scale,
-                            unsigned procs_count, unsigned io_streams, IoPolicy io_policy);
+        RunStats run_stats;
+
+        Plan make_plan_impl(const std::string& path, std::size_t scale, unsigned procs_count,
+                            unsigned io_streams, IoPolicy io_policy);
+        void process_c_impl(const std::string& path, bool ascii, bool filter, const Plan& plan);
         size_t calc_reserve() const
         {
             return Substrings::calc_reserve(amount);
         }
-        void accumulate(ReducedKeys& rkeys);
+        void accumulate(ReducedKeys& rkeys, MergeStats& merge);
         void prune();
         Estimations tune_on_size(const std::string& path, unsigned pool_size, unsigned scale);
         void truncate();

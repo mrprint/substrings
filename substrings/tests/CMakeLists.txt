@@ -128,6 +128,13 @@ else()
     target_link_libraries(substrings_benchmarks PRIVATE -latomic)
 endif()
 
+if(WIN32)
+    # peak_rss_size() uses GetProcessMemoryInfo(); MSVC maps it to kernel32,
+    # MinGW needs the psapi import library.
+    target_link_libraries(substrings_tests PRIVATE psapi)
+    target_link_libraries(substrings_benchmarks PRIVATE psapi)
+endif()
+
 add_test(NAME substrings_tests COMMAND substrings_tests)
 set_tests_properties(substrings_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

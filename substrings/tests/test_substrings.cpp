@@ -334,6 +334,122 @@ namespace
               "process() keeps non-ascii substrings when ascii is false");
     }
 
+    void test_process_stats()
+    {
+        const std::string data = "abcabcabc";
+        InspectableSubstrings subs(3, 5, 1, false);
+        const ScanStats stats = subs.process(data, false, false);
+
+        std::size_t occurrences = 0;
+        for (const auto& [key, value] : subs.all_keys())
+            occurrences += value;
+
+        check(stats.starts == 7, "process() stats count start positions");
+        check(stats.probes == 18, "process() stats count probed windows");
+        check(stats.keys == subs.all_keys().size(),
+              "process() stats key count matches the map");
+        check(stats.occurrences == occurrences,
+              "process() stats occurrence count matches the map values");
+        check(stats.entropy_rejected == 0 && stats.ascii_rejected == 0,
+              "process() stats report no filter rejections when filters are off");
+    }
+
+    void test_process_stats_entropy()
+    {
+        const std::string data(64, 'A');
+
+        InspectableSubstrings fast(4, 8, 1, false);
+        const ScanStats fast_stats = fast.process(data, false, true);
+        check(fast_stats.starts == 61, "fast entropy stats count every start");
+        check(fast_stats.probes == 61,
+              "fast entropy stats count only the first window per start");
+        check(fast_stats.entropy_rejected == 61,
+              "fast entropy stats count rejected windows");
+
+        InspectableSubstrings exact(4, 8, 1, true);
+        const ScanStats exact_stats = exact.process(data, false, true);
+        check(exact_stats.probes == 295,
+              "exact entropy stats count every probed window");
+        check(exact_stats.entropy_rejected == 295,
+              "exact entropy stats count every rejected window");
+        check(exact_stats.keys == 0, "exact entropy stats keep no rejected keys");
+    }
+
+    void test_process_stats_ascii()
+    {
+        std::string data;
+        data.push_back(static_cast<char>(0x80));
+        data += "abc";
+
+        InspectableSubstrings subs(1, 3, 1);
+        const ScanStats stats = subs.process(data, true, false);
+        check(stats.starts == 4, "ascii stats count every start");
+        check(stats.probes == 7, "ascii stats count windows up to the first failure");
+        check(stats.ascii_rejected == 1, "ascii stats count the failed window");
+    }
+
+    void test_make_plan()
+    {
+        const auto path = make_temp_file(4096);
+        InspectableConcurrent subs(7, 10, 1, 1, 30);
+        const auto plan = subs.make_plan(path.string(), 1, 2, IoPolicy::Sequential);
+
+        check(plan.file_size == 4096, "make_plan() reports the file size");
+        check(plan.chunks >= 1, "make_plan() reports at least one chunk");
+        check(plan.chunk_bytes * plan.chunks + plan.tail_bytes == plan.file_size,
+              "make_plan() chunk layout adds up to the file size");
+        check(plan.workers >= 1 && plan.workers <= plan.chunks,
+              "make_plan() worker count fits the chunk count");
+        check(plan.io_policy == IoPolicy::Sequential && plan.streams == 1,
+              "make_plan() honours an explicit sequential policy");
+        check(plan.requested_policy == IoPolicy::Sequential,
+              "make_plan() keeps the requested I/O policy");
+
+        std::filesystem::remove(path);
+    }
+
+    void test_make_plan_small_file()
+    {
+        const auto path = make_temp_file(5);
+        InspectableConcurrent subs(7, 10, 1, 1, 30);
+        const auto plan = subs.make_plan(path.string(), 1, 2, IoPolicy::Sequential);
+
+        check(plan.chunks == 1 && plan.chunk_bytes == 5,
+              "make_plan() uses one chunk for a file shorter than maxl");
+        check(plan.drop_forced_off && plan.drop_volume == 0,
+              "make_plan() reports a disabled drop filter for a whole-file chunk");
+
+        std::filesystem::remove(path);
+    }
+
+    void test_concurrent_stats()
+    {
+        const std::string data = "abcdefgabcdefgabcdefgabcdefgabcdefgabc";
+        const auto path = make_temp_file(data);
+
+        InspectableConcurrent subs(4, 6, 1, 1, 10);
+        subs.process_c(path.string(), false, false, 1, 2, IoPolicy::Sequential);
+
+        check(subs.stats().file_size == data.size(),
+              "process_c() stats report the file size");
+        check(subs.stats().scan.starts == data.size() - 4 + 1,
+              "process_c() stats count every start position once");
+        check(subs.stats().merge.final_keys == subs.reduced().size(),
+              "process_c() stats final key count matches the merged map");
+
+        std::size_t printed = 0;
+        for ([[maybe_unused]] auto&& item : subs.top_c())
+            ++printed;
+
+        const TopStats& top = subs.stats().top;
+        check(top.pool > 0, "top_c() stats report a non-empty candidate pool");
+        check(top.accepted == printed, "top_c() stats count the printed results");
+        check(top.examined == top.accepted + top.suppressed,
+              "top_c() stats split examined candidates into accepted and suppressed");
+
+        std::filesystem::remove(path);
+    }
+
     void test_process_file_short()
     {
         const auto path =
@@ -915,6 +1031,9 @@ namespace
         test_process_trailing_suffix();
         test_process_ascii();
         test_process_non_ascii();
+        test_process_stats();
+        test_process_stats_entropy();
+        test_process_stats_ascii();
         test_process_file_short();
         test_process_file_empty();
         test_process_file_golden();
@@ -934,12 +1053,15 @@ namespace
         test_process_entropy_modes();
 
         test_concurrent_counts();
+        test_concurrent_stats();
         test_concurrent_drop_modes();
         test_concurrent_io_policies();
 #if defined(SUBSTRINGS_THREAD_SPLIT)
         test_concurrent_thread_split();
 #endif
         test_tune_on_size();
+        test_make_plan();
+        test_make_plan_small_file();
         test_default_procs_count();
         test_slice_single_chunk();
         test_slice_two_chunks();

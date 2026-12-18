@@ -36,6 +36,9 @@ extern unsigned skip, drop;
 extern bool ascii;
 extern bool nofilter;
 extern bool exact;
+extern bool stats_detail;
+extern bool quiet;
+extern bool no_progress;
 extern substrings::IoPolicy io_policy;
 
 bool handle_args(int argc, char* argv[]);
@@ -44,6 +47,7 @@ class ProgressIndicator {
     std::mutex mtx;
     std::size_t total, progress, percent;
     bool updated;
+    bool enabled;
 
 public:
 
@@ -54,9 +58,11 @@ public:
     };
 
     ProgressIndicator() = delete;
-    explicit ProgressIndicator(std::size_t total) : total(total), progress(0), percent(0), updated(false) {};
+    explicit ProgressIndicator(std::size_t total, bool enabled = true) : total(total), progress(0), percent(0), updated(false), enabled(enabled) {};
     void update(std::size_t val)
     {
+        if (!enabled)
+            return;
         std::scoped_lock lock(mtx);
         if (val > progress) {
             progress = val;
@@ -69,3 +75,7 @@ public:
     }
     void display(Phase phase=Phase::Work);
 };
+
+void print_run_header(const substrings::SubstringsConcurrent::Plan& plan);
+void print_run_summary(const substrings::RunStats& stats, double total_ms,
+                       std::size_t peak_rss, std::size_t printed);

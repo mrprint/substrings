@@ -23,37 +23,11 @@
 #pragma once
 
 #include <chrono>
-#include <string>
-#include <iostream>
-#include <format>
 
-class TimeIt final {
-protected:
-#if defined(TIME_IT)
-    std::chrono::high_resolution_clock::time_point stime;
-    std::string msg;
-#endif
-public:
-#if defined(TIME_IT)
-    TimeIt() : stime(std::chrono::high_resolution_clock::now()) {}
-    explicit TimeIt(const std::string& msg) : stime(std::chrono::high_resolution_clock::now()), msg(msg) {}
-    ~TimeIt()
-    {
-        try
-        {
-            auto ftime = std::chrono::high_resolution_clock::now();
-            std::chrono::duration<double, std::milli> dur = ftime - stime;
-            if (!msg.empty())
-                std::cerr << msg << " ";
-            std::cerr << std::format("{:%T}", dur) << std::endl;
-        }
-        catch (...)
-        {
-        }
-    }
-#else
-    TimeIt() {}
-    explicit TimeIt(const std::string& msg) {}
-    ~TimeIt() {}
-#endif
-};
+// Milliseconds between two steady-clock samples. The benchmark has its own
+// elapsed_ms() helper, so this name stays distinct.
+inline double milliseconds_between(std::chrono::steady_clock::time_point start,
+                                   std::chrono::steady_clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
