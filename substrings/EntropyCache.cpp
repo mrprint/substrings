@@ -27,73 +27,17 @@
 using namespace std;
 using namespace substrings;
 
-constexpr auto RESTORE_PER = 1000;
-
 myfastmath::Log2<float> fastlog2;
 
 EntropyCache::EntropyCache(bool exact_)
+    : use_states(exact_)
 {
-    // Kept for source compatibility; both modes use the per-length states.
-    (void)exact_;
 }
 
 EntropyCache::~EntropyCache() = default;
 
-float EntropyCache::estimate(DataView data, size_t start, unsigned length)
+float EntropyCache::estimate_multi(DataView data, size_t start, size_t len)
 {
-    const size_t len = static_cast<size_t>(length);
-    if (len == 0)
-        return 0.0f;
-
-    // Hot path: the inline legacy state is used for repeated windows of the
-    // same length. This is the old single-state fast path, without a vector
-    // lookup or an out-of-line helper call per window.
-    if (legacy_valid &&
-        legacy.length == len &&
-        legacy.start != numeric_limits<size_t>::max() &&
-        start == legacy.start + 1)
-    {
-        State& state = legacy;
-        const bool need_save = state.counter % RESTORE_PER == 0;
-        ++state.counter;
-
-        if (!need_save) {
-            auto& out = state.freqs[state.chr];
-            if (out.freq > 0) {
-                state.entropy += out.entropy;
-                out.freq--;
-                if (out.freq > 0) {
-                    out.entropy = calculate(out.freq, len);
-                    state.entropy -= out.entropy;
-                }
-                else {
-                    out.entropy = 0.0f;
-                }
-            }
-
-            auto& in = state.freqs[static_cast<uint8_t>(data.back())];
-            if (in.freq > 0)
-                state.entropy += in.entropy;
-            in.freq++;
-            in.entropy = calculate(in.freq, len);
-            state.entropy -= in.entropy;
-
-            state.chr = static_cast<uint8_t>(data[0]);
-            state.start = start;
-        }
-        else {
-            state.entropy = shannon_entropy_save(data, state);
-            state.start = start;
-            state.length = len;
-            state.chr = data.empty() ? 0 : static_cast<uint8_t>(data[0]);
-        }
-
-        last_len = len;
-        return state.entropy;
-    }
-
-    // Cold path: first window of a run, a length change, or a skipped start.
-    // Per-length states let alternating lengths slide instead of recomputing.
     if (states.size() <= len)
         states.resize(len + 1);
     State& state = states[len];
@@ -130,24 +74,14 @@ float EntropyCache::estimate(DataView data, size_t start, unsigned length)
         state.entropy -= in.entropy;
 
         state.chr = static_cast<uint8_t>(data[0]);
-        state.start = start;
     }
     else {
         ++state.counter;
         state.entropy = shannon_entropy_save(data, state);
-        state.start = start;
         state.length = len;
-        state.chr = data.empty() ? 0 : static_cast<uint8_t>(data[0]);
     }
 
-    if (len == last_len) {
-        legacy = state;
-        legacy_valid = true;
-    }
-    else {
-        legacy_valid = false;
-    }
-    last_len = len;
+    state.start = start;
     return state.entropy;
 }
 
