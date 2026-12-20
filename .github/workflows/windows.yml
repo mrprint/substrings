@@ -1,0 +1,159 @@
+name: Windows (LLVM/Clang)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["**"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Windows x64 with clang-cl
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Determine version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            version="${version#release_}"
+            lower="$(printf '%s' "$tag" | tr '[:upper:]' '[:lower:]')"
+            case "$lower" in
+              *alpha*|*beta*|*preview*|*rc*|*dev*) prerelease=true ;;
+              *) prerelease=false ;;
+            esac
+          else
+            version="$(git describe --tags --always --dirty="-dev" 2>/dev/null || echo 0.0.0)"
+            version="${version#v}"
+            version="${version#release_}"
+            prerelease=false
+          fi
+
+          file_version="$(printf '%s' "$version" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file_version=$file_version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Locate Visual Studio and clang-cl
+        id: toolchain
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere not found"
+          }
+
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio not found"
+          }
+
+          $candidates = @(
+            (Join-Path $vsPath "VC\Tools\Llvm\x64\bin\clang-cl.exe"),
+            (Join-Path $vsPath "VC\Tools\Llvm\bin\clang-cl.exe"),
+            "C:\Program Files\LLVM\bin\clang-cl.exe"
+          )
+          $clangCl = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $clangCl) {
+            $command = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+            if ($command) { $clangCl = $command.Source }
+          }
+          if (-not $clangCl) {
+            throw "clang-cl not found in Visual Studio or PATH"
+          }
+
+          "VS_PATH=$vsPath" | Out-File -Append $env:GITHUB_ENV
+          "CLANG_CL=$clangCl" | Out-File -Append $env:GITHUB_ENV
+          & $clangCl --version
+
+      - name: Prepare clang-cl build settings
+        id: clang
+        shell: pwsh
+        run: |
+          # The clang-cl benchmark variant builds with _MSC_BUILD undefined and
+          # treats system.cpp as a Windows (MinGW-style) source, without editing
+          # the repository. CMAKE_PROJECT_INCLUDE applies these options before
+          # the top-level CMakeLists reaches the subdirectory.
+          $include = Join-Path $env:RUNNER_TEMP "substrings-clang-cl.cmake"
+          $lines = @(
+            'if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")',
+            '    add_compile_options(-U_MSC_BUILD -D__MINGW32__)',
+            'endif()'
+          )
+          Set-Content -Path $include -Value $lines -Encoding utf8
+          "CMAKE_PROJECT_INCLUDE=$include" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Configure with clang-cl
+        shell: cmd
+        run: |
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          cmake -S . -B build-clang -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_CXX_COMPILER="%CLANG_CL%" ^
+            -DCMAKE_PROJECT_INCLUDE="%CMAKE_PROJECT_INCLUDE%"
+
+      - name: Build Release
+        shell: cmd
+        run: |
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          cmake --build build-clang --target substrings
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = "x64\Release\substrings.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Build output not found: $exe"
+          }
+          & $exe --help 2>$null | Out-Null
+          $code = $LASTEXITCODE
+          if ($code -ne 1) {
+            throw "substrings --help returned exit code $code"
+          }
+          exit 0
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $zip = "dist/substrings-${{ steps.meta.outputs.file_version }}-windows-x64-clang.zip"
+          New-Item -ItemType Directory -Path dist, package -Force | Out-Null
+          Copy-Item "x64\Release\substrings.exe" package\
+          Copy-Item README.md, LICENSE package\
+          Compress-Archive -Path package\* -DestinationPath $zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: substrings-${{ steps.meta.outputs.file_version }}-windows-x64-clang
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          files: dist/substrings-${{ steps.meta.outputs.file_version }}-windows-x64-clang.zip
